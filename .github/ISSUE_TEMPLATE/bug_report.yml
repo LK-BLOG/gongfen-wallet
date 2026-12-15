@@ -1,0 +1,16 @@
+name: 问题报告
+description: 描述可以复现的问题
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤与实际结果
+      description: 写明应用版本、Android 版本、网络和服务器部署方式。不要提供恢复码、密钥或原始数据库。
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期结果
+    validations:
+      required: true

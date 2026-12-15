@@ -1,0 +1,34 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
+
+# Local servers, credentials and user data
+**/node_modules/
+**/.wrangler/
+**/.local-state/
+worker/dist/
+worker/dist-check/
+outputs/
+worker/local-server.json
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+*.db
+*.db-*
+*.sqlite*
+*.log
+*.pem
+*.key
+__pycache__/
+.DS_Store
+Thumbs.db

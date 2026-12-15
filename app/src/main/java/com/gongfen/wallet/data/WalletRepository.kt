@@ -1,0 +1,712 @@
+package com.gongfen.wallet.data
+
+import android.content.Context
+import androidx.room.withTransaction
+import com.gongfen.wallet.crypto.CryptoBox
+import com.gongfen.wallet.crypto.EnvelopeKinds
+import com.gongfen.wallet.relay.RelayClient
+import com.gongfen.wallet.timer.TimerSnapshot
+import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.encodeToString
+
+class CreditException(val shortfallMilli: Long, val payerName: String) :
+    Exception("信用额度不足：$payerName 还差 ${Amounts.format(shortfallMilli)}")
+
+class WalletRepository(
+    context: Context,
+    val db: WalletDatabase,
+    val teamPrefs: TeamPrefs,
+    val relay: RelayClient = RelayClient()
+) {
+    val identityStore = IdentityStore(context.applicationContext)
+
+    val jobs: Flow<List<JobEntity>> = db.jobDao().observe()
+    val members: Flow<List<TeamMemberEntity>> = db.memberDao().observe()
+    val ledgerOps: Flow<List<LedgerOpEntity>> = db.ledgerOpDao().observe()
+    val sessions: Flow<List<WorkSessionEntity>> = db.sessionDao().observe()
+    val pendingOutbox: Flow<Int> = db.outboxDao().observePendingCount()
+
+    suspend fun seedDefaultsIfEmpty() {
+        if (db.jobDao().all().isEmpty()) {
+            Defaults.jobs.forEachIndexed { index, seed ->
+                db.jobDao().upsert(
+                    JobEntity(
+                        name = seed.name,
+                        emoji = seed.emoji,
+                        rateMilli = seed.rateMilli,
+                        rateMinutes = seed.rateMinutes,
+                        sortOrder = index
+                    )
+                )
+            }
+        }
+    }
+
+    /** 老工作费率统一换算成“每 8 小时”口径。 */
+    suspend fun normalizeJobUnits() {
+        db.jobDao().all().forEach { job ->
+            if (job.rateMinutes != 480 && job.rateMinutes > 0) {
+                val perDay = job.rateMilli * 480 / job.rateMinutes
+                db.jobDao().upsert(job.copy(rateMilli = perDay, rateMinutes = 480))
+            }
+        }
+    }
+
+    suspend fun saveJob(job: JobEntity) = db.jobDao().upsert(job.copy(version = System.currentTimeMillis()))
+
+    suspend fun deleteJob(id: String) = db.jobDao().delete(id)
+
+    /** 普通成员发布/删除工作：先改本地，再广播 JOB，管理员收到后统一更新团队目录。 */
+    suspend fun submitJobToAdmin(identity: IdentityData, job: JobEntity?, deletedJobId: String = "") {
+        if (identity.isAdmin) return
+        val payload = EnvelopePayload(
+            jobJson = job?.let { JsonCodec.json.encodeToString(it) }.orEmpty(),
+            deletedJobId = deletedJobId,
+            note = "工作变更",
+            profile = CryptoBox.signedProfile(identity)
+        )
+        val targets = db.memberDao().all().filter { it.userId != identity.userId && it.encPub.isNotBlank() }
+        for (target in targets) {
+            val envelope = buildEnvelope(identity, target.userId, target.encPub, EnvelopeKinds.JOB, payload)
+            enqueue(envelope, target.userId, EnvelopeKinds.JOB)
+        }
+    }
+
+    suspend fun allJobs(): List<JobEntity> = db.jobDao().all()
+
+    suspend fun allMembers(): List<TeamMemberEntity> = db.memberDao().all()
+
+    suspend fun member(id: String): TeamMemberEntity? = db.memberDao().byId(id)
+
+    suspend fun saveMember(member: TeamMemberEntity) = db.memberDao().upsert(member)
+
+    suspend fun selfMember(identity: IdentityData): TeamMemberEntity {
+        val existing = db.memberDao().byId(identity.userId)
+        return existing ?: TeamMemberEntity(
+            userId = identity.userId,
+            name = identity.name,
+            bio = identity.bio,
+            encPub = identity.encPub,
+            sigPub = identity.sigPub,
+            isAdmin = identity.isAdmin,
+            joinYear = identity.joinYear,
+            joinMonth = identity.joinMonth,
+            founder = identity.founder
+        ).also { db.memberDao().upsert(it) }
+    }
+
+    suspend fun allOps(): List<LedgerOpEntity> = db.ledgerOpDao().allAsc()
+
+    suspend fun balanceMap(): Map<String, Long> = LedgerMath.balances(db.ledgerOpDao().allAsc())
+
+    suspend fun balanceOf(userId: String): Long = LedgerMath.balanceFor(db.ledgerOpDao().allAsc(), userId)
+
+    suspend fun creditLimitOf(userId: String): Long {
+        val member = db.memberDao().byId(userId) ?: return 0L
+        return Membership.creditLimitMilli(member)
+    }
+
+    suspend fun tierOf(userId: String): MemberTier {
+        val member = db.memberDao().byId(userId) ?: return MemberTier.NEW
+        return Membership.tier(member)
+    }
+
+    suspend fun shortfall(userId: String, delta: Long): Long {
+        val balance = balanceOf(userId)
+        val member = db.memberDao().byId(userId) ?: return Long.MAX_VALUE
+        return LedgerMath.shortfall(balance, delta, Membership.creditLimitMilli(member))
+    }
+
+    /** 余额 + 信用额度，扣掉还没发生的应收应付不算，就是这个人现在还能支配的上限。 */
+    suspend fun availableCredit(userId: String): Long {
+        val balance = balanceOf(userId)
+        val member = db.memberDao().byId(userId) ?: return balance
+        return balance + Membership.creditLimitMilli(member)
+    }
+
+    // ---------------- 零和交易 ----------------
+
+    suspend fun createWorkPayment(
+        identity: IdentityData,
+        snapshot: TimerSnapshot,
+        payers: List<TeamMemberEntity>
+    ): Result<LedgerOpEntity> {
+        if (identity.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包，不能打工"))
+        val total = snapshot.pointsMilli
+        if (total <= 0) return Result.failure(IllegalArgumentException("本次时长为 0"))
+        val validPayers = payers.filter { it.userId != identity.userId && !it.isAdmin && it.encPub.isNotBlank() }
+        if (validPayers.isEmpty()) return Result.failure(IllegalArgumentException("至少选一个老板"))
+        val shares = LedgerMath.split(total, validPayers.size)
+        val participants = buildList {
+            add(LedgerParticipant(identity.userId, identity.name, total))
+            validPayers.forEachIndexed { index, payer ->
+                add(LedgerParticipant(payer.userId, payer.name, -shares[index]))
+            }
+        }
+        val session = WorkSessionEntity(
+            jobId = snapshot.jobId,
+            jobName = snapshot.jobName,
+            emoji = snapshot.emoji,
+            rateMilli = snapshot.rateMilli,
+            rateMinutes = snapshot.rateMinutes,
+            payerIdsJson = JsonCodec.json.encodeToString(validPayers.map { it.userId }),
+            startedAt = snapshot.sessionStartedAt,
+            endedAt = System.currentTimeMillis(),
+            activeMs = snapshot.accumulatedMs,
+            pointsMilli = total
+        )
+        val op = LedgerOpEntity(
+            kind = "WORK",
+            title = "工时工资 · ${snapshot.jobName}",
+            note = "老板：" + validPayers.joinToString("、") { it.name },
+            totalMilli = total,
+            participantsJson = JsonCodec.encodeParticipants(participants),
+            jobName = snapshot.jobName,
+            sessionId = session.id,
+            occurredAt = System.currentTimeMillis(),
+            createdBy = identity.userId,
+            status = "SEALED"
+        )
+        db.withTransaction {
+            db.sessionDao().upsert(session)
+            db.ledgerOpDao().insert(op)
+        }
+        broadcastOp(identity, op)
+        return Result.success(op)
+    }
+
+    suspend fun createTransfer(
+        identity: IdentityData,
+        to: TeamMemberEntity,
+        amountMilli: Long,
+        note: String
+    ): Result<LedgerOpEntity> {
+        if (identity.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包"))
+        if (to.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包，不能收转账"))
+        if (amountMilli <= 0) return Result.failure(IllegalArgumentException("金额不对"))
+        if (to.userId == identity.userId) return Result.failure(IllegalArgumentException("不能转给自己"))
+        val missing = shortfall(identity.userId, -amountMilli)
+        if (missing > 0) return Result.failure(CreditException(missing, identity.name))
+        val participants = listOf(
+            LedgerParticipant(identity.userId, identity.name, -amountMilli),
+            LedgerParticipant(to.userId, to.name, amountMilli)
+        )
+        val op = LedgerOpEntity(
+            kind = "PAY",
+            title = "转给 ${to.name}",
+            note = note,
+            totalMilli = amountMilli,
+            participantsJson = JsonCodec.encodeParticipants(participants),
+            occurredAt = System.currentTimeMillis(),
+            createdBy = identity.userId,
+            status = "SEALED"
+        )
+        db.ledgerOpDao().insert(op)
+        broadcastOp(identity, op)
+        return Result.success(op)
+    }
+
+    suspend fun createTaskSettlement(
+        identity: IdentityData,
+        task: TaskEntity,
+        claim: TaskClaimEntity,
+        actualMinutes: Int,
+        amountMilli: Long,
+        siblings: List<TaskClaimEntity>
+    ): Result<LedgerOpEntity> {
+        if (identity.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包"))
+        if (task.publisherId != identity.userId) return Result.failure(IllegalArgumentException("只有发布者能结算"))
+        if (claim.taskId != task.id) return Result.failure(IllegalArgumentException("领取记录不匹配"))
+        if (claim.userId == identity.userId) return Result.failure(IllegalArgumentException("不能结算自己"))
+        if (claim.completedAt <= 0) return Result.failure(IllegalArgumentException("对方还没完成任务"))
+        if (claim.settledAt > 0) return Result.failure(IllegalArgumentException("这一单已经结算过了"))
+        if (actualMinutes !in 1..task.durationMinutes) return Result.failure(IllegalArgumentException("实际时长要在 1~${task.durationMinutes} 分钟"))
+        if (amountMilli <= 0 || amountMilli > task.rewardMilli) {
+            return Result.failure(IllegalArgumentException("结算金额要在 0~${Amounts.format(task.rewardMilli)} 之间"))
+        }
+        val opId = "TASK-${task.id}-${claim.userId}"
+        db.ledgerOpDao().byId(opId)?.let { return Result.success(it) }
+
+        // ---- 零和信用账：把“已完成未结算”的其它领取者一起算进发布者的可用额度 ----
+        val others = siblings.filter { it.userId != claim.userId && it.taskId == task.id && it.completedAt > 0 }
+        val reserved = others.sumOf {
+            TaskRules.defaultSettlement(task.rewardMilli, task.durationMinutes, it.settlementMinutes.takeIf { m -> m > 0 } ?: task.durationMinutes)
+        }
+        val spent = others.filter { it.settledAt > 0 }.sumOf { it.settlementMilli }
+        val allMinutes = actualMinutes + others.sumOf { it.settlementMinutes.coerceAtLeast(0) }
+        val allAmounts = amountMilli + others.filter { it.settledAt <= 0 }.sumOf { it.settlementMilli.coerceAtLeast(0) }
+        val (minutesShare, amountShare, lastClaimant) = TaskRules.shareOf(
+            actualMinutes = actualMinutes,
+            amountMilli = amountMilli,
+            allMinutes = allMinutes,
+            allAmountsMilli = allAmounts
+        )
+        val available = availableCredit(identity.userId)
+        val missing = TaskRules.settleShortfall(
+            balance = balanceOf(identity.userId),
+            creditLimit = Membership.creditLimitMilli(db.memberDao().byId(identity.userId) ?: return Result.failure(IllegalArgumentException("成员不存在"))),
+            alreadySpentMilli = spent,
+            alreadyReservedMilli = reserved,
+            minutesShare = minutesShare,
+            amountShare = amountShare,
+            lastClaimant = lastClaimant
+        )
+        if (missing > 0) return Result.failure(CreditException(missing, identity.name))
+        if (available < 0) return Result.failure(CreditException(-available, identity.name))
+
+        val participants = listOf(
+            LedgerParticipant(identity.userId, identity.name, -amountMilli),
+            LedgerParticipant(claim.userId, claim.name, amountMilli)
+        )
+        val op = LedgerOpEntity(
+            id = opId,
+            kind = "TASK",
+            title = "任务结算 · ${task.title}",
+            note = "实际 ${actualMinutes} 分钟",
+            totalMilli = amountMilli,
+            participantsJson = JsonCodec.encodeParticipants(participants),
+            jobName = task.title,
+            occurredAt = System.currentTimeMillis(),
+            createdBy = identity.userId,
+            status = "SEALED"
+        )
+        db.ledgerOpDao().insert(op)
+        broadcastOp(identity, op)
+        return Result.success(op)
+    }
+
+    private suspend fun broadcastOp(identity: IdentityData, op: LedgerOpEntity) {
+        val opJson = JsonCodec.json.encodeToString(op)
+        val targets = db.memberDao().all().filter { it.userId != identity.userId && it.encPub.isNotBlank() }
+        for (target in targets) {
+            val payload = EnvelopePayload(
+                opJson = opJson,
+                note = op.title,
+                issuedAt = System.currentTimeMillis(),
+                profile = CryptoBox.signedProfile(identity)
+            )
+            val envelope = buildEnvelope(identity, target.userId, target.encPub, EnvelopeKinds.LEDGER, payload)
+            enqueue(envelope, target.userId, EnvelopeKinds.LEDGER)
+        }
+    }
+
+    suspend fun applyIncomingOp(opJson: String): Boolean = runCatching {
+        val op = JsonCodec.json.decodeFromString<LedgerOpEntity>(opJson)
+        if (!LedgerMath.valid(op)) return false
+        if (op.occurredAt <= teamPrefs.resetAt) return false
+        db.ledgerOpDao().insert(op)
+        true
+    }.getOrDefault(false)
+
+    suspend fun applySnapshot(snapshotJson: String): Int = runCatching {
+        val ops = JsonCodec.json.decodeFromString<List<LedgerOpEntity>>(snapshotJson)
+        val validOps = ops.filter { LedgerMath.valid(it) && it.occurredAt > teamPrefs.resetAt }
+        db.ledgerOpDao().insertAll(validOps)
+        validOps.size
+    }.getOrDefault(0)
+
+    suspend fun snapshotJson(): String =
+        JsonCodec.json.encodeToString(db.ledgerOpDao().allAsc())
+
+    suspend fun clearAllBalances(identity: IdentityData): Result<Unit> = runCatching {
+        if (!identity.isAdmin) error("只有管理员能清空")
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            db.ledgerOpDao().clear()
+            db.sessionDao().clear()
+            db.outboxDao().clear()
+            db.inboxDao().clear()
+        }
+        teamPrefs.resetAt = now
+        val targets = db.memberDao().all().filter { it.userId != identity.userId && it.encPub.isNotBlank() }
+        for (target in targets) {
+            val payload = EnvelopePayload(
+                resetAt = now,
+                note = "工会余额数据已清零",
+                issuedAt = now,
+                profile = CryptoBox.signedProfile(identity)
+            )
+            val envelope = buildEnvelope(identity, target.userId, target.encPub, EnvelopeKinds.RESET, payload)
+            enqueue(envelope, target.userId, EnvelopeKinds.RESET)
+        }
+    }
+
+    suspend fun applyReset(resetAt: Long) {
+        if (resetAt <= teamPrefs.resetAt) return
+        db.withTransaction {
+            db.ledgerOpDao().clear()
+            db.sessionDao().clear()
+            db.outboxDao().clear()
+            db.inboxDao().clear()
+        }
+        teamPrefs.resetAt = resetAt
+    }
+
+    // ---------------- 目录 ----------------
+
+    suspend fun catalogSnapshot(): CatalogPayload {
+        val jobs = db.jobDao().all().map {
+            JobSnapshot(it.id, it.name, it.emoji, it.rateMilli, it.rateMinutes, it.enabled, it.sortOrder)
+        }
+        val members = db.memberDao().all().map {
+            MemberSnapshot(
+                userId = it.userId,
+                name = it.name,
+                bio = it.bio,
+                encPub = it.encPub,
+                sigPub = it.sigPub,
+                isAdmin = it.isAdmin,
+                joinYear = it.joinYear,
+                joinMonth = it.joinMonth,
+                founder = it.founder
+            )
+        }
+        return CatalogPayload(
+            version = MonoStamp.next(),
+            currencyName = teamPrefs.pointsName,
+            jobs = jobs,
+            members = members,
+            resetAt = teamPrefs.resetAt,
+            pointsName = teamPrefs.pointsName,
+            pointsCode = teamPrefs.pointsCode,
+            teamName = teamPrefs.teamName,
+            coverImage = teamPrefs.coverImage,
+            updatedAt = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun catalogJson(): String = JsonCodec.json.encodeToString(catalogSnapshot())
+
+    /**
+     * 云端目录 -> 本地。
+     *
+     * 以前这里无脑把 teamName / pointsName / coverImage 覆盖成本地值，
+     * 于是"刚改完名字还没上传成功 / 上传了但被另一台设备用旧版本盖掉"时，
+     * 下一次打开就会看到名字从新的变回旧的。
+     *
+     * 现在只有【云端版本号 > 本地记录的云端版本号】才算"云端确实更新了"，
+     * 否则一律保本地；而本地刚改过的字段（stamp 比云端版本新）也不接受覆盖。
+     */
+    suspend fun applyCatalog(identity: IdentityData, plainJson: String): Boolean = runCatching {
+        val payload = JsonCodec.json.decodeFromString<CatalogPayload>(plainJson)
+        if (payload.resetAt > teamPrefs.resetAt) {
+            applyReset(payload.resetAt)
+        }
+        // 目录是“全量快照”，但成员表里的开荒元老、加入时间、最后在线这些字段是
+        // 由管理员在客户端维护的本地权威值，快照里可能是旧的甚至缺失。
+        // 改成 upsert + 按 id 对账删除：快照里不再出现的人才是真的被移除了。
+        val incomingIds = payload.members.map { it.userId }.toSet()
+        db.withTransaction {
+            db.jobDao().upsertAll(
+                payload.jobs.map {
+                    JobEntity(it.id, it.name, it.emoji, it.rateMilli, it.rateMinutes, it.enabled, it.sortOrder, payload.version)
+                }
+            )
+            for (snapshot in payload.members) {
+                val local = db.memberDao().byId(snapshot.userId)
+                db.memberDao().upsert(
+                    TeamMemberEntity(
+                        userId = snapshot.userId,
+                        name = snapshot.name,
+                        bio = snapshot.bio,
+                        encPub = snapshot.encPub,
+                        sigPub = snapshot.sigPub,
+                        isAdmin = snapshot.isAdmin,
+                        // 加入时间：谁有值用谁，快照里是 0 而本地有，就保本地。
+                        joinYear = if (snapshot.joinYear > 0) snapshot.joinYear else local?.joinYear ?: 0,
+                        joinMonth = if (snapshot.joinMonth in 1..12) snapshot.joinMonth else local?.joinMonth ?: 0,
+                        founder = snapshot.founder || (local?.founder ?: false),
+                        color = local?.color ?: "#07C160",
+                        joinedAt = local?.joinedAt ?: System.currentTimeMillis(),
+                        lastSeen = local?.lastSeen ?: System.currentTimeMillis()
+                    )
+                )
+            }
+            val stale = db.memberDao().all().map { it.userId }.filter { it !in incomingIds }
+            for (id in stale) db.memberDao().deleteById(id)
+        }
+
+        // ---- 文本字段：按"云端版本 vs 本地写入时间"决定谁赢 ----
+        val cloudVersion = teamPrefs.cloudVersion
+        val incomingIsNewer = payload.version > cloudVersion
+
+        val newTeamName = MergeRules.pick(
+            local = teamPrefs.teamName,
+            localVersion = teamPrefs.teamNameStamp,
+            remote = payload.teamName,
+            remoteVersion = payload.version
+        )
+        if (newTeamName != teamPrefs.teamName && (incomingIsNewer || newTeamName == payload.teamName)) {
+            teamPrefs.putStamped("team_name", newTeamName, payload.version)
+        }
+
+        val incomingPoints = payload.pointsName.ifBlank { payload.currencyName }
+        val newPointsName = MergeRules.pick(
+            local = teamPrefs.pointsName,
+            localVersion = teamPrefs.pointsNameStamp,
+            remote = incomingPoints,
+            remoteVersion = payload.version
+        )
+        if (newPointsName != teamPrefs.pointsName) {
+            teamPrefs.putStamped("points_name", newPointsName, payload.version)
+        }
+        // 加入码：云端有值且更新才覆盖，本地为空才补
+        if (payload.pointsCode.isNotBlank() && (incomingIsNewer || teamPrefs.pointsCode.isBlank())) {
+            teamPrefs.pointsCode = payload.pointsCode
+        }
+
+        // 背景图：允许"云端删除"传播，但本地刚改过的不接受覆盖
+        val incomingCoverIsNewer = incomingIsNewer && payload.version > teamPrefs.coverStamp
+        if (incomingCoverIsNewer) {
+            teamPrefs.putStamped("cover_image", payload.coverImage, payload.version)
+        }
+
+        if (incomingIsNewer) teamPrefs.cloudVersion = payload.version
+
+        selfMember(identity)
+        normalizeJobUnits()
+        // IdentityData 里的 teamName / pointsName 只是"当前社区"的一份拷贝，
+        // 必须拿合并后的 prefs 回写，否则下次 reload() 又会把旧值灌回 prefs。
+        identityStore.save(
+            identity.copy(
+                teamName = teamPrefs.teamName,
+                pointsName = teamPrefs.pointsName,
+                pointsCode = teamPrefs.pointsCode,
+                catalogVersion = maxOf(identity.catalogVersion, payload.version)
+            )
+        )
+        true
+    }.getOrDefault(false)
+
+    suspend fun uploadCatalog(identity: IdentityData): Result<Unit> {
+        // 先把当前要上传的内容打个版本号，和 payload 保持一致。
+        val json = catalogJson()
+        val version = JsonCodec.json.decodeFromString<CatalogPayload>(json).version
+        val aad = "gongfen-catalog-v1:${identity.teamId}"
+        val ciphertext = CryptoBox.symmetricSeal(identity.teamKey, json, aad)
+        return relay.putCatalog(identity, ciphertext, version).onSuccess {
+            // 上传成功 = 这个版本已经是云端最新的，本地可以安心接受它
+            teamPrefs.cloudVersion = maxOf(teamPrefs.cloudVersion, version)
+            identityStore.save(
+                identity.copy(
+                    catalogVersion = version,
+                    teamName = teamPrefs.teamName,
+                    pointsName = teamPrefs.pointsName,
+                    pointsCode = teamPrefs.pointsCode
+                )
+            )
+        }
+    }
+
+    suspend fun downloadCatalog(identity: IdentityData): Result<Boolean> =
+        relay.getCatalog(identity).mapCatching { ciphertext ->
+            val aad = "gongfen-catalog-v1:${identity.teamId}"
+            val plain = CryptoBox.symmetricOpen(identity.teamKey, ciphertext, aad)
+                ?: error("工作目录解密失败")
+            applyCatalog(identity, plain)
+        }
+
+    suspend fun buildInvite(identity: IdentityData, requestedCode: String? = null): Pair<String, InvitePayload> {
+        val code = requestedCode?.let(PointsRules::normalizeCode)?.takeIf { it.isNotBlank() }
+            ?: teamPrefs.pointsCode.takeIf { it.isNotBlank() }
+            ?: PointsRules.randomCode()
+        val pointsName = teamPrefs.pointsName
+        val invite = CryptoBox.signInvite(identity, catalogJson(), relay.baseUrl(identity), pointsName, code)
+        return code to invite
+    }
+
+    suspend fun publishPoints(identity: IdentityData, name: String, code: String): Result<Unit> {
+        if (!identity.isAdmin) return Result.failure(IllegalStateException("只有管理员能改积分设置"))
+        val normalizedName = PointsRules.normalizeName(name)
+        val normalizedCode = PointsRules.normalizeCode(code)
+        if (!PointsRules.validName(normalizedName)) return Result.failure(IllegalArgumentException("积分名称要 2~20 个字"))
+        if (!PointsRules.validCode(normalizedCode)) return Result.failure(IllegalArgumentException("加入码要 8 位字母或数字"))
+        val oldName = teamPrefs.pointsName
+        val oldCode = teamPrefs.pointsCode
+        // 打时间戳，防止上传成功前拉到的旧目录把新积分名盖回去
+        teamPrefs.putStamped("points_name", normalizedName, MonoStamp.next())
+        teamPrefs.pointsCode = normalizedCode
+        val signed = CryptoBox.signInvite(identity, catalogJson(), relay.baseUrl(identity), normalizedName, normalizedCode)
+        val result = relay.putPoints(identity, normalizedName, normalizedCode, JsonCodec.json.encodeToString(signed))
+        if (result.isFailure) {
+            teamPrefs.pointsName = oldName
+            teamPrefs.pointsCode = oldCode
+            val raw = result.exceptionOrNull()?.message.orEmpty()
+            val friendly = when {
+                raw.contains("积分名称已被占用") -> "积分名称已被占用，换一个"
+                raw.contains("积分编号已被占用") -> "加入码已被占用，换一个"
+                raw.contains("加入码已被占用") -> "加入码已被占用，换一个"
+                else -> raw.ifBlank { "发布积分设置失败" }
+            }
+            return Result.failure(IllegalStateException(friendly))
+        }
+        identityStore.save(identity.copy(teamName = teamPrefs.teamName, pointsName = normalizedName, pointsCode = normalizedCode))
+        uploadCatalog(identity)
+        backup(identity)
+        return Result.success(Unit)
+    }
+
+    // ---------------- 备份 ----------------
+
+    suspend fun backup(identity: IdentityData): Result<Unit> = runCatching {
+        val bundle = BackupBundle(
+            identity = identity,
+            jobs = db.jobDao().all().map {
+                JobSnapshot(it.id, it.name, it.emoji, it.rateMilli, it.rateMinutes, it.enabled, it.sortOrder)
+            },
+            members = db.memberDao().all(),
+            ledgerOps = db.ledgerOpDao().allAsc(),
+            sessions = db.sessionDao().all(),
+            tasks = db.taskDao().all(),
+            taskClaims = db.taskClaimDao().all()
+        )
+        val blob = CryptoBox.encryptWithRecoveryCode(
+            identity.recoveryCode,
+            identity.userId,
+            JsonCodec.json.encodeToString(bundle)
+        )
+        relay.putBackup(identity, blob).getOrThrow()
+    }
+
+    /**
+     * 用备份覆盖本地。
+     *
+     * 恢复成功后必须把 prefs 也一起改回来并打时间戳，
+     * 否则下一次 applyCatalog 又会拿云端的旧值把刚恢复的社区名盖掉。
+     */
+    suspend fun restoreFromBundle(bundle: BackupBundle) {
+        db.withTransaction {
+            db.jobDao().clear()
+            db.memberDao().clear()
+            db.ledgerOpDao().clear()
+            db.sessionDao().clear()
+            db.outboxDao().clear()
+            db.inboxDao().clear()
+            db.taskDao().clear()
+            db.taskClaimDao().clear()
+            db.jobDao().upsertAll(
+                bundle.jobs.map {
+                    JobEntity(
+                        id = it.id,
+                        name = it.name,
+                        emoji = it.emoji,
+                        rateMilli = it.rateMilli,
+                        rateMinutes = it.rateMinutes,
+                        enabled = it.enabled,
+                        sortOrder = it.sortOrder
+                    )
+                }
+            )
+            db.memberDao().upsertAll(bundle.members)
+            db.ledgerOpDao().insertAll(bundle.ledgerOps)
+            db.sessionDao().upsertAllSessions(bundle.sessions)
+            db.taskDao().upsertAll(bundle.tasks)
+            db.taskClaimDao().upsertAll(bundle.taskClaims)
+        }
+    }
+
+    private suspend fun SessionDao.upsertAllSessions(sessions: List<WorkSessionEntity>) {
+        sessions.forEach { upsert(it) }
+    }
+
+    // ---------------- 信封 / 同步 ----------------
+
+    fun buildEnvelope(
+        identity: IdentityData,
+        to: String,
+        toEncPub: String,
+        kind: String,
+        payload: EnvelopePayload
+    ): Envelope = CryptoBox.seal(identity, toEncPub, to, kind, JsonCodec.json.encodeToString(payload))
+
+    suspend fun enqueue(envelope: Envelope, to: String, kind: String) {
+        db.outboxDao().upsert(
+            OutboxEntity(
+                id = envelope.header.id,
+                toUserId = to,
+                kind = kind,
+                envelopeJson = JsonCodec.json.encodeToString(envelope)
+            )
+        )
+    }
+
+    suspend fun snapshotTargets(): List<TeamMemberEntity> =
+        db.memberDao().all().filter { it.encPub.isNotBlank() }
+
+    suspend fun announceJoin(identity: IdentityData) {
+        if (identity.adminEncPub.isBlank()) return
+        val payload = EnvelopePayload(
+            note = "加入 ${identity.teamName}",
+            joinYear = identity.joinYear,
+            joinMonth = identity.joinMonth,
+            profile = CryptoBox.signedProfile(identity)
+        )
+        val envelope = buildEnvelope(identity, identity.adminId, identity.adminEncPub, EnvelopeKinds.JOIN, payload)
+        enqueue(envelope, identity.adminId, EnvelopeKinds.JOIN)
+    }
+
+    suspend fun broadcastProfile(identity: IdentityData) {
+        val payload = EnvelopePayload(
+            note = "档案更新",
+            profile = CryptoBox.signedProfile(identity),
+            issuedAt = System.currentTimeMillis()
+        )
+        val targets = db.memberDao().all().filter { it.userId != identity.userId && it.encPub.isNotBlank() }
+        for (target in targets) {
+            val envelope = buildEnvelope(identity, target.userId, target.encPub, EnvelopeKinds.PROFILE, payload)
+            enqueue(envelope, target.userId, EnvelopeKinds.PROFILE)
+        }
+    }
+
+    suspend fun updateMemberFromProfile(profile: ProfileRecord): TeamMemberEntity {
+        val existing = db.memberDao().byId(profile.userId)
+        val member = TeamMemberEntity(
+            userId = profile.userId,
+            name = profile.name,
+            bio = profile.bio,
+            encPub = profile.encPub,
+            sigPub = profile.sigPub,
+            isAdmin = existing?.isAdmin ?: (profile.role == "ADMIN"),
+            joinYear = profile.joinYear,
+            joinMonth = profile.joinMonth,
+            founder = existing?.founder ?: false
+        )
+        db.memberDao().upsert(member)
+        return member
+    }
+
+    suspend fun markInbox(envelopeId: String, kind: String): Boolean {
+        val exists = db.inboxDao().contains(envelopeId) > 0
+        if (!exists) db.inboxDao().insert(InboxEntity(envelopeId, kind = kind))
+        return !exists
+    }
+
+    suspend fun outboxDue(): List<OutboxEntity> = db.outboxDao().due(System.currentTimeMillis())
+
+    suspend fun markOutboxSent(id: String) = db.outboxDao().markSent(id)
+
+    suspend fun retryOutbox(item: OutboxEntity) {
+        val attempts = item.attempts + 1
+        db.outboxDao().update(
+            item.copy(
+                attempts = attempts,
+                nextAttemptAt = System.currentTimeMillis() + minOf(3600_000L, 15_000L shl minOf(attempts, 7)),
+                status = if (attempts >= 20) "FAILED" else "PENDING"
+            )
+        )
+    }
+
+    suspend fun clearAllLocal() {
+        db.withTransaction {
+            db.jobDao().clear()
+            db.memberDao().clear()
+            db.ledgerOpDao().clear()
+            db.sessionDao().clear()
+            db.outboxDao().clear()
+            db.inboxDao().clear()
+            db.taskDao().clear()
+            db.taskClaimDao().clear()
+        }
+        identityStore.clear()
+    }
+}

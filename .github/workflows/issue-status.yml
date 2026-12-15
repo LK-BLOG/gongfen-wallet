@@ -1,0 +1,55 @@
+name: Set native issue status
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+        type: string
+      status:
+        description: Native GitHub issue status
+        required: true
+        type: choice
+        options:
+          - Draft
+          - Backlog
+          - Todo
+          - In progress
+          - In review
+          - Done
+          - Not planned
+          - Duplicate
+      duplicate_of:
+        description: Original issue number (required for Duplicate)
+        required: false
+        type: string
+permissions:
+  issues: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check availability, update and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ inputs.issue }}
+          STATUS: ${{ inputs.status }}
+          DUPLICATE_OF: ${{ inputs.duplicate_of }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid issue number'; exit 1; }
+          gh api "repos/$REPO/planning-statuses" --jq '.[].name' | grep -Fx -- "$STATUS"
+          gh api "repos/$REPO/issues/$ISSUE" --jq '.pull_request == null' | grep -Fx true
+          if [[ "$STATUS" == 'Duplicate' ]]; then
+            [[ "$DUPLICATE_OF" =~ ^[1-9][0-9]*$ && "$DUPLICATE_OF" != "$ISSUE" ]] || { echo 'Invalid original issue number'; exit 1; }
+            gh api "repos/$REPO/issues/$DUPLICATE_OF" --jq '.pull_request == null' | grep -Fx true
+            duplicate_id=$(gh api "repos/$REPO/issues/$DUPLICATE_OF" --jq '.id')
+            gh api --method PATCH "repos/$REPO/issues/$ISSUE" -f "status=$STATUS" -F "duplicate_issue_id=$duplicate_id" --silent
+          else
+            gh api --method PATCH "repos/$REPO/issues/$ISSUE" -f "status=$STATUS" --silent
+          fi
+          actual=$(gh api "repos/$REPO/issues/$ISSUE" --jq '.status.name')
+          [[ "$actual" == "$STATUS" ]] || { echo "Status not applied: $actual"; exit 1; }
+          echo "Issue #$ISSUE: $actual"
