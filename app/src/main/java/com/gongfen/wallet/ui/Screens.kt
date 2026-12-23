@@ -2,6 +2,11 @@ package com.gongfen.wallet.ui
 
 import com.gongfen.wallet.ui.theme.AppColors
 
+import androidx.compose.ui.res.painterResource
+import androidx.compose.runtime.saveable.rememberSaveable
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.graphics.Bitmap
@@ -343,6 +348,9 @@ fun HomeScreen(vm: WalletViewModel) {
     val ops by vm.ledgerOps.collectAsStateWithLifecycle()
     val user = identity ?: return
 
+    val syncing by vm.syncing.collectAsStateWithLifecycle()
+    val holds by vm.holds.collectAsStateWithLifecycle()
+    val held = holds[user.userId] ?: 0L
     var pull by remember { mutableFloatStateOf(0f) }
     val density = androidx.compose.ui.platform.LocalDensity.current
     val maxPull = with(density) { 108.dp.toPx() }
@@ -363,6 +371,7 @@ fun HomeScreen(vm: WalletViewModel) {
 
             override suspend fun onPreFling(available: Velocity): Velocity {
                 if (pull <= 0f) return Velocity.Zero
+                if (pull >= maxPull * 0.58f) vm.syncNow()
                 try {
                     animate(pull, 0f, animationSpec = spring(dampingRatio = 0.68f, stiffness = 380f)) { value, _ ->
                         pull = value.coerceAtLeast(0f)
@@ -381,7 +390,7 @@ fun HomeScreen(vm: WalletViewModel) {
     ) {
         item {
             WalletHomeHeader(
-                teamName, coverImage, balance, tier, creditLimit, currency,
+                teamName, coverImage, balance, tier, creditLimit, currency, held, syncing,
                 myMember?.let { Membership.joinText(it) } ?: "未填", with(density) { pull.toDp() }
             ) { vm.push(Route(R.COMMUNITIES)) }
         }
@@ -417,6 +426,7 @@ fun HomeScreen(vm: WalletViewModel) {
             }
         }
 
+        item { TransferNotice(vm, user.userId, ops) }
         item {
             Box(Modifier.padding(horizontal = 20.dp)) {
                 BalanceStatsCard(ops, user.userId, currency) { vm.push(Route(R.BALANCE_STATS)) }
@@ -440,6 +450,8 @@ private fun WalletHomeHeader(
     tier: MemberTier,
     creditLimit: Long,
     currency: String,
+    held: Long,
+    syncing: Boolean,
     joined: String,
     stretch: androidx.compose.ui.unit.Dp,
     onSwitchCommunity: () -> Unit
@@ -507,16 +519,30 @@ private fun WalletHomeHeader(
                 }
                 Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 16.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("当前余额", color = AppColors.muted, fontSize = 13.sp)
+                    Text(when {
+                    syncing -> "正在同步…"
+                    stretch >= 62.64.dp -> "松开同步"
+                    stretch > 8.dp -> "下拉同步"
+                    else -> "当前余额 · $currency"
+                }, modifier = Modifier.weight(1f), color = AppColors.muted, fontSize = 13.sp)
                     Spacer(Modifier.weight(1f))
                     TierBadge(tier)
                 }
                 Spacer(Modifier.height(6.dp))
-                Text(Amounts.format(balance), color = if (balance < 0) AppColors.danger else balanceInk,
-                    fontSize = 44.sp, lineHeight = 48.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-1.2).sp)
-                Spacer(Modifier.height(6.dp))
-                Text(if (balance > 0) "正数是盈余" else if (balance < 0) "负数是欠账" else "零余额，不欠不富",
-                    color = AppColors.muted, fontSize = 13.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val amount = Amounts.format(balance)
+                    Column(Modifier.weight(1f)) {
+                        Text(amount, color = if (balance < 0) AppColors.danger else balanceInk,
+                            fontSize = when { amount.length > 10 -> 24.sp; amount.length > 7 -> 32.sp; else -> 44.sp },
+                            fontWeight = FontWeight.SemiBold, letterSpacing = (-1).sp)
+                        Text("可用 ${Amounts.format(balance + creditLimit - held)} $currency", color = balanceInk,
+                            style = MaterialTheme.typography.bodyMedium)
+                        if (held > 0) Text("结算预留 ${Amounts.format(held)}", color = AppColors.gold,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    MollyPet(waiting = held > 0, active = syncing)
+                }
+                if (syncing) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp), color = AppColors.greenDeep)
                 HorizontalDivider(Modifier.padding(vertical = 10.dp), color = AppColors.border)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     HomeInfo("信用额度", "${Amounts.format(creditLimit)} $currency", Modifier.weight(1.8f))
@@ -544,9 +570,9 @@ private fun PayTile(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
-    Surface(onClick = onClick, color = AppColors.card, shape = RoundedCornerShape(20.dp), modifier = modifier.height(112.dp)) {
+    Surface(onClick = onClick, color = AppColors.card, shape = RoundedCornerShape(20.dp), modifier = modifier.heightIn(min = 102.dp)) {
         Row(
-            Modifier.fillMaxSize().padding(horizontal = 14.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -595,12 +621,15 @@ private fun StartWorkSheet(
     var selectedJob by remember(presetJobId) { mutableStateOf(presetJobId ?: enabled.firstOrNull()?.id.orEmpty()) }
     LaunchedEffect(enabled) {
         if (selectedJob.isBlank() || enabled.none { it.id == selectedJob }) {
-            selectedJob = enabled.firstOrNull()?.id.orEmpty()
+            selectedJob = ""
         }
     }
-    val payers = members.filter { it.userId != selfId && !it.isAdmin }
+    val balances by vm.balances.collectAsStateWithLifecycle()
+    val holds by vm.holds.collectAsStateWithLifecycle()
+    val payers = members.filter { it.userId != selfId && !it.isAdmin && it.encPub.isNotBlank() }
     var selectedPayers by remember { mutableStateOf(setOf<String>()) }
     val currency by vm.currencyName.collectAsStateWithLifecycle()
+    LaunchedEffect(payers) { selectedPayers = selectedPayers.intersect(payers.map { it.userId }.toSet()) }
     val job = enabled.firstOrNull { it.id == selectedJob }
 
     AlertDialog(
@@ -610,7 +639,7 @@ private fun StartWorkSheet(
             Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("选工作", fontWeight = FontWeight.SemiBold)
                 if (enabled.isEmpty()) {
-                    Text("管理员还没加工作", color = AppColors.muted)
+                    Text("还没有可用工种，请先发布工作", color = AppColors.muted)
                 }
                 enabled.forEach { item ->
                     Row(
@@ -632,7 +661,7 @@ private fun StartWorkSheet(
                 Spacer(Modifier.height(4.dp))
                 Text("谁给工资（可多选，平摊）", fontWeight = FontWeight.SemiBold)
                 if (payers.isEmpty()) {
-                    Text("工会里还没有别的成员，先去邀请老板", color = AppColors.danger, style = MaterialTheme.typography.bodySmall)
+                    Text("暂无可付款成员，请同步成员资料", color = AppColors.danger, style = MaterialTheme.typography.bodySmall)
                 }
                 payers.forEach { member ->
                     Row(
@@ -652,7 +681,7 @@ private fun StartWorkSheet(
                         Column(Modifier.weight(1f)) {
                             Text(member.name, fontWeight = FontWeight.SemiBold)
                             Text(
-                                "${Membership.tier(member).label} · 信用上限 ${Amounts.format(Membership.creditLimitMilli(member))}",
+                                "${Membership.tier(member).label} · 可用 ${Amounts.format((balances[member.userId] ?: 0L) + Membership.creditLimitMilli(member) - (holds[member.userId] ?: 0L))} $currency",
                                 color = AppColors.muted,
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -746,7 +775,7 @@ fun OpRow(op: LedgerOpEntity, myId: String?, currency: String, showAll: Boolean 
                 }
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(op.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(op.title, fontWeight = FontWeight.SemiBold)
                     Text(dateFmt.format(Date(op.occurredAt)), color = AppColors.muted, style = MaterialTheme.typography.bodySmall)
                 }
                 if (myDelta != null) {
@@ -859,10 +888,23 @@ fun LedgerScreen(vm: WalletViewModel) {
     val user = vm.identity.collectAsStateWithLifecycle().value
     val currency by vm.currencyName.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    var mine by rememberSaveable { mutableStateOf(!vm.isAdmin) }
+    val visible = remember(ops, mine, user?.userId) {
+        if (!mine) ops else ops.filter { op -> op.participants().any { it.userId == user?.userId } }
+    }
+    val scope = rememberCoroutineScope()
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         if (uri != null) {
-            context.contentResolver.openOutputStream(uri)?.use { it.write(vm.csv().toByteArray(Charsets.UTF_8)) }
-            vm.snack("CSV 已导出")
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    runCatching {
+                        checkNotNull(context.contentResolver.openOutputStream(uri)).use {
+                            it.write(vm.csv().toByteArray(Charsets.UTF_8))
+                        }
+                    }.isSuccess
+                }
+                vm.snack(if (saved) "CSV 已导出" else "导出失败，请检查保存位置")
+            }
         }
     }
     LazyColumn(
@@ -872,16 +914,28 @@ fun LedgerScreen(vm: WalletViewModel) {
     ) {
         item {
             PageHeader(
-                "全部流水",
-                "零和账本 · 所有人的每一笔",
+                "账本",
+                if (mine) "与我有关的收支" else "社区全部流水",
                 onBack = if (vm.canGoBack()) ({ vm.pop() }) else null,
                 action = {
                     if (vm.isAdmin) IconButton(onClick = { export.launch("工分流水.csv") }) { Icon(Icons.Outlined.FileDownload, "导出 CSV") }
                 }
             )
         }
-        if (ops.isEmpty()) item { EmptyView("账本还是平的", "所有人余额都是 0") }
-        items(ops, key = { it.id }) { op -> OpRow(op, user?.userId, currency, showAll = true) }
+        if (!vm.isAdmin) item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = mine, onClick = { mine = true }, label = { Text("我的收支") })
+                FilterChip(selected = !mine, onClick = { mine = false }, label = { Text("社区全部") })
+            }
+        }
+        if (visible.isEmpty()) item {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                MollyPet(waiting = true)
+                Text(if (mine) "暂无个人收支" else "暂无社区流水", color = AppColors.muted)
+                TextButton(onClick = vm::syncNow) { Text("同步账本", color = AppColors.greenDeep) }
+            }
+        }
+        items(visible, key = { it.id }) { op -> OpRow(op, user?.userId, currency, showAll = true) }
     }
 }
 
@@ -924,9 +978,10 @@ fun JobsScreen(vm: WalletViewModel) {
                     if (!vm.isAdmin) {
                         FilledTonalButton(
                             onClick = { startJob = job },
+                            enabled = job.enabled,
                             colors = ButtonDefaults.filledTonalButtonColors(containerColor = AppColors.greenSoft, contentColor = AppColors.greenDeep),
                             shape = RoundedCornerShape(50)
-                        ) { Text("开始") }
+                        ) { Text(if (job.enabled) "开始" else "已停用") }
                     }
                 }
             }
@@ -1301,6 +1356,7 @@ fun TeamSettingsScreen(vm: WalletViewModel) {
 fun SettingsScreen(vm: WalletViewModel) {
     val identity by vm.identity.collectAsStateWithLifecycle()
     val pending by vm.pendingOutbox.collectAsStateWithLifecycle()
+    val failed by vm.failedCount.collectAsStateWithLifecycle()
     val user = identity ?: return
     var soundOn by remember { mutableStateOf(vm.soundEnabled()) }
     var volume by remember { mutableStateOf(vm.soundVolume()) }
@@ -1360,7 +1416,7 @@ fun SettingsScreen(vm: WalletViewModel) {
         item {
             CardBox {
                 Text("同步与备份", fontWeight = FontWeight.Bold)
-                Text(if (pending > 0) "$pending 条加密数据待转发" else "全部已转发", color = if (pending > 0) AppColors.gold else AppColors.greenDeep)
+                DeliverySummary(pending, failed)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { vm.syncNow() }, shape = RoundedCornerShape(50)) { Text("立即同步") }
                     OutlinedButton(onClick = { vm.backupNow() }, shape = RoundedCornerShape(50)) { Text("加密备份") }
@@ -1461,6 +1517,7 @@ internal fun encodeCommunityCover(
 fun SecurityScreen(vm: WalletViewModel) {
     val identity by vm.identity.collectAsStateWithLifecycle()
     val pending by vm.pendingOutbox.collectAsStateWithLifecycle()
+    val failed by vm.failedCount.collectAsStateWithLifecycle()
     val user = identity ?: return
     var reveal by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -1495,7 +1552,7 @@ fun SecurityScreen(vm: WalletViewModel) {
         item {
             CardBox {
                 Text("加密备份", fontWeight = FontWeight.Bold)
-                Text(if (pending > 0) "$pending 条待转发" else "全部已转发", color = if (pending > 0) AppColors.gold else AppColors.greenDeep)
+                DeliverySummary(pending, failed)
                 Button(onClick = { vm.backupNow() }, shape = RoundedCornerShape(50)) { Text("立即上传加密备份") }
             }
         }
@@ -1515,12 +1572,17 @@ fun SecurityScreen(vm: WalletViewModel) {
 fun RestoreScreen(vm: WalletViewModel) {
     var userId by remember { mutableStateOf("") }
     var code by remember { mutableStateOf("") }
+    var showCode by remember { mutableStateOf(false) }
     val loading by vm.loading.collectAsStateWithLifecycle()
     Column(Modifier.fillMaxSize().background(AppColors.bg).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PageHeader("恢复账号", "输入用户 ID 和恢复码", onBack = { vm.pop() })
         CardBox {
             OutlinedTextField(userId, { userId = it }, label = { Text("用户 ID（GF-...）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(code, { code = it }, label = { Text("恢复码") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(code, { code = it }, label = { Text("恢复码") }, singleLine = true,
+                visualTransformation = if (showCode) androidx.compose.ui.text.input.VisualTransformation.None
+                    else androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                trailingIcon = { TextButton(onClick = { showCode = !showCode }) { Text(if (showCode) "隐藏" else "显示", color = AppColors.greenDeep) } },
+                modifier = Modifier.fillMaxWidth())
             PrimaryButton(if (loading) "恢复中..." else "从加密备份恢复", enabled = !loading) {
                 vm.restoreAccount(userId, code) { ok, msg ->
                     vm.snack(msg)
@@ -1528,6 +1590,65 @@ fun RestoreScreen(vm: WalletViewModel) {
                 }
             }
             Text("云端只有密文，恢复码是唯一钥匙。", color = AppColors.muted, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun MollyPet(waiting: Boolean = false, active: Boolean = false) {
+    val frame = when {
+        active -> com.gongfen.wallet.R.drawable.molly_3
+        waiting -> com.gongfen.wallet.R.drawable.molly_6
+        else -> com.gongfen.wallet.R.drawable.molly_0
+    }
+    Image(painterResource(frame), contentDescription = null, modifier = Modifier.size(72.dp))
+}
+
+@Composable
+private fun DeliverySummary(pending: Int, failed: Int) {
+    Text(when {
+        failed > 0 -> "$failed 条发送失败 · $pending 条待发送"
+        pending > 0 -> "$pending 条待发送"
+        else -> "没有待发送的消息"
+    }, color = when {
+        failed > 0 -> AppColors.danger
+        pending > 0 -> AppColors.gold
+        else -> AppColors.greenDeep
+    })
+}
+
+@Composable
+private fun TransferNotice(vm: WalletViewModel, userId: String, ops: List<LedgerOpEntity>) {
+    val failed by vm.failedCount.collectAsStateWithLifecycle()
+    val open = remember(ops, userId) {
+        ops.filter { it.createdBy == userId && it.kind == "PAY" && it.status in listOf("QUEUED", "DELIVERED") }
+    }
+    if (failed == 0 && open.isEmpty()) return
+    val queued = open.count { it.status == "QUEUED" }
+    Surface(onClick = { vm.push(Route(R.LEDGER)) }, color = AppColors.goldSoft,
+        modifier = Modifier.padding(horizontal = 20.dp).fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+        Column(Modifier.padding(16.dp)) {
+            if (failed > 0) Text("$failed 条消息发送失败", color = AppColors.danger)
+            if (open.isNotEmpty()) Text("转账 · $queued 笔待同步，${open.size - queued} 笔待确认", color = AppColors.gold)
+            Text("查看账本，核对前请勿重复付款", color = AppColors.gold, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+internal fun MollyClock(vm: WalletViewModel) {
+    val timer by vm.timerUi.collectAsStateWithLifecycle()
+    if (!timer.running || vm.isAdmin) return
+    Surface(color = if (timer.paused) AppColors.goldSoft else AppColors.greenSoft) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).clickable { vm.push(Route(R.TIMER)) }.padding(vertical = 8.dp)) {
+                Text(timer.jobName, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
+                Text((if (timer.paused) "已暂停 · " else "计时中 · ") +
+                    com.gongfen.wallet.timer.TimeMath.formatDuration(timer.accumulatedMs))
+            }
+            TextButton(onClick = { if (timer.paused) vm.resumeTimer() else vm.pauseTimer() }) {
+                Text(if (timer.paused) "继续" else "暂停", color = AppColors.greenDeep)
+            }
         }
     }
 }

@@ -100,6 +100,12 @@ interface LedgerOpDao {
 
 @Dao
 interface OutboxDao {
+    @Query("SELECT COUNT(*) FROM outbox WHERE status = 'FAILED'")
+    fun failedCount(): Flow<Int>
+
+    @Query("SELECT * FROM outbox WHERE kind = 'TASK_INTENT' AND status IN ('PREPARED','RECONCILE')")
+    fun observeIntents(): Flow<List<OutboxEntity>>
+
     @Query("SELECT * FROM outbox WHERE kind = 'TASK_INTENT' AND status IN ('PREPARED','RECONCILE')")
     suspend fun intents(): List<OutboxEntity>
 

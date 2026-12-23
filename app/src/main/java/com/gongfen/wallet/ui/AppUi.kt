@@ -285,7 +285,7 @@ private fun MainShell(vm: WalletViewModel) {
     val stack by vm.stack.collectAsStateWithLifecycle()
     val current = stack.lastOrNull() ?: Route(R.HOME)
     val previous = stack.getOrNull(stack.size - 2)
-    val tabs = listOf(R.HOME, R.WORKFLOW, R.ME)
+    val tabs = listOf(R.HOME, R.JOBS, R.WORKFLOW, R.LEDGER, R.ME)
     val showTabs = stack.size == 1 && current.r in tabs
 
     val fullBleedHome = current.r == R.HOME && !vm.isAdmin
@@ -300,7 +300,7 @@ private fun MainShell(vm: WalletViewModel) {
 
     Scaffold(
         containerColor = AppColors.bg,
-        bottomBar = { if (showTabs) BottomBar(vm, current.r) }
+        bottomBar = { if (showTabs) Column { MollyClock(vm); BottomBar(vm, current.r) } }
     ) { padding ->
         val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
         Box(Modifier.fillMaxSize().padding(
@@ -409,26 +409,29 @@ private fun SwipeBackHost(
 private fun BottomBar(vm: WalletViewModel, current: R) {
     val items = listOf(
         Triple(R.HOME, "首页", Icons.Outlined.Home),
-        Triple(R.WORKFLOW, "工作流", Icons.Outlined.Work),
+        Triple(R.JOBS, "工作", Icons.Outlined.Work),
+        Triple(R.WORKFLOW, "任务", Icons.Outlined.Assignment),
+        Triple(R.LEDGER, "账本", Icons.Outlined.ReceiptLong),
         Triple(R.ME, "我的", Icons.Outlined.Person)
     )
     Surface(shadowElevation = 12.dp, color = AppColors.card) {
         Row(
-            Modifier.fillMaxWidth().navigationBarsPadding().height(64.dp).padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().navigationBarsPadding().heightIn(min = 64.dp).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             items.forEach { (route, label, icon) ->
                 val selected = current == route
                 Column(
                     Modifier.weight(1f).clip(RoundedCornerShape(14.dp))
+                        .background(if (selected) AppColors.greenSoft else Color.Transparent)
                         .clickable { vm.selectTab(Route(route)) }
                         .padding(vertical = 6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Icon(icon, label, tint = if (selected) AppColors.green else AppColors.muted, modifier = Modifier.size(24.dp))
+                    Icon(icon, label, tint = if (selected) AppColors.greenDeep else AppColors.muted, modifier = Modifier.size(24.dp))
                     Text(
                         label,
-                        color = if (selected) AppColors.green else AppColors.muted,
+                        color = if (selected) AppColors.greenDeep else AppColors.muted,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                     )
@@ -442,6 +445,7 @@ private fun BottomBar(vm: WalletViewModel, current: R) {
 private fun RouteContent(vm: WalletViewModel, route: Route, preview: Boolean) {
     when (route.r) {
         R.HOME -> if (vm.isAdmin) AdminHomeScreen(vm) else HomeScreen(vm)
+        R.JOBS -> JobsScreen(vm)
         R.WORKFLOW -> WorkflowScreen(vm)
         R.WORKLOG -> WorkLogScreen(vm)
         R.BALANCE_STATS -> BalanceStatsScreen(vm)

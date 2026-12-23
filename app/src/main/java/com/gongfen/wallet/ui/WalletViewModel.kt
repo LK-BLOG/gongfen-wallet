@@ -49,7 +49,7 @@ import java.util.Locale
 import java.util.UUID
 
 enum class R {
-    HOME, WORKFLOW, WORKLOG, BALANCE_STATS, COMMUNITIES, TIMER, ME, RECEIVE, SCAN, TRANSFER, SUCCESS,
+    HOME, JOBS, WORKFLOW, WORKLOG, BALANCE_STATS, COMMUNITIES, TIMER, ME, RECEIVE, SCAN, TRANSFER, SUCCESS,
     LEDGER, MEMBERS, COMMUNITY_PROFILE, PROFILE, TEAM_SETTINGS, SECURITY, RESTORE, SETTINGS
 }
 
@@ -71,6 +71,11 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
     val members: StateFlow<List<TeamMemberEntity>> = repo.members.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val ledgerOps: StateFlow<List<LedgerOpEntity>> = repo.ledgerOps.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val sessions: StateFlow<List<WorkSessionEntity>> = repo.sessions.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val failedCount = repo.db.outboxDao().failedCount().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val holds = repo.db.outboxDao().observeIntents().map { rows ->
+        rows.map { com.gongfen.wallet.data.JsonCodec.json.decodeFromString<com.gongfen.wallet.data.SettlementIntent>(it.envelopeJson).op }
+            .groupBy { it.createdBy }.mapValues { entry -> entry.value.sumOf { it.totalMilli } }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
     val pendingOutbox: StateFlow<Int> = repo.pendingOutbox.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
     val tasks: StateFlow<List<TaskEntity>> = taskRepo.tasks.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val taskClaims: StateFlow<List<TaskClaimEntity>> = taskRepo.claims.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -500,9 +505,9 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
         val payers = snap.payerIds.mapNotNull { id -> members.value.firstOrNull { it.userId == id && !it.isAdmin } }
         if (payers.isEmpty()) return
         val shares = com.gongfen.wallet.data.LedgerMath.split(snap.pointsMilli, payers.size)
-        val balances = repo.balanceMap()
+        val balances = this.balances.value
         for ((index, payer) in payers.withIndex()) {
-            val available = balances.getOrDefault(payer.userId, 0L) + creditLimit(payer)
+            val available = balances.getOrDefault(payer.userId, 0L) + creditLimit(payer) - (holds.value[payer.userId] ?: 0L)
             val share = shares[index]
             // 可用额度只剩 10% 以内就预警并暂停，避免结算时才炸。
             if (share >= available * 9 / 10 || available <= 0) {
@@ -510,7 +515,7 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
                 container.timer.pause()
                 _timer.value = timerStore.snapshot()
                 CreditAlert.playWarning(getApplication())
-                _creditError.value = "${payer.name} 快付不起了：可用额度约 ${Amounts.format(available)}，本次需分摊 ${Amounts.format(share)}。计时已自动暂停，随时可以结算。"
+                _creditError.value = "${payer.name} 快付不起了：可用额度约 ${Amounts.format(available)}，本次需分摊 ${Amounts.format(share)}。已暂停并保留工时，结算时会核对额度。"
                 return
             }
         }
@@ -1039,13 +1044,22 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val _syncing = MutableStateFlow(false)
+    val syncing = _syncing.asStateFlow()
     fun syncNow() {
+        if (!_syncing.compareAndSet(false, true)) return
         viewModelScope.launch {
-            _loading.value = true
-            val result = SyncEngine(getApplication()).sync()
-            _loading.value = false
-            snack(if (result.error != null) "同步失败：${result.error}" else "发出 ${result.sent} · 收到 ${result.received}")
-            reload()
+            try {
+                val result = SyncEngine(getApplication()).sync()
+                snack(if (result.error != null) "同步失败：${result.error}" else "发出 ${result.sent} · 收到 ${result.received}")
+                reload()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                snack("暂时无法同步，请稍后重试")
+            } finally {
+                _syncing.value = false
+            }
         }
     }
 
