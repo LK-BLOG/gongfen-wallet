@@ -9,22 +9,32 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
+// MollyPaw BRAND.md · old green* aliases are retained for existing screens.
 private val LightColors = lightColorScheme(
-    primary = Color(0xFFB5DFBD),
-    onPrimary = Color(0xFF233610),
-    primaryContainer = Color(0xFFE3F1E6),
-    onPrimaryContainer = Color(0xFF1F3A32),
-    secondary = Color(0xFFFFC881),
-    onSecondary = Color(0xFF302700),
-    secondaryContainer = Color(0xFFFFE9CB),
-    onSecondaryContainer = Color(0xFF4A3000),
-    background = Color(0xFFFAF7F0),
-    onBackground = Color(0xFF1D2925),
-    surface = Color(0xFFFFFEFA),
-    onSurface = Color(0xFF1D2925),
-    surfaceVariant = Color(0xFFF3F0E8),
-    onSurfaceVariant = Color(0xFF5F6F67),
-    outline = Color(0xFFD5DFD8),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFFFFAF5),
+    surfaceContainer = Color(0xFFFFF8F0),
+    surfaceContainerHigh = Color(0xFFF5EDE3),
+    surfaceContainerHighest = Color(0xFFF0E3D4),
+    inverseSurface = Color(0xFF3A2A1A),
+    inverseOnSurface = Color(0xFFFFF8F0),
+    inversePrimary = Color(0xFFFFCA94),
+    tertiary = Color(0xFFA67B5B),
+    primary = Color(0xFFD4823A),
+    onPrimary = Color(0xFF271709),
+    primaryContainer = Color(0xFFF5E6D5),
+    onPrimaryContainer = Color(0xFF6B4226),
+    secondary = Color(0xFF8B5E3C),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFFFE5C7),
+    onSecondaryContainer = Color(0xFF6B4226),
+    background = Color(0xFFFFF8F0),
+    onBackground = Color(0xFF6B4226),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF6B4226),
+    surfaceVariant = Color(0xFFF5EDE3),
+    onSurfaceVariant = Color(0xFF79573F),
+    outline = Color(0xFFE5D3BF),
     error = Color(0xFFC43D32),
     onError = Color.White,
     errorContainer = Color(0xFFFFEDEA),
@@ -32,21 +42,30 @@ private val LightColors = lightColorScheme(
 )
 
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFFB2EA87),
-    onPrimary = Color(0xFF0F241C),
-    primaryContainer = Color(0xFF293F28),
-    onPrimaryContainer = Color(0xFFC8EAB5),
-    secondary = Color(0xFFFFDE43),
-    onSecondary = Color(0xFF2A2110),
-    secondaryContainer = Color(0xFF3A2C12),
-    onSecondaryContainer = Color(0xFFFFE2A8),
-    background = Color(0xFF0F1412),
-    onBackground = Color(0xFFE7F2EC),
-    surface = Color(0xFF171F1B),
-    onSurface = Color(0xFFE7F2EC),
-    surfaceVariant = Color(0xFF222B26),
-    onSurfaceVariant = Color(0xFFA8BAB0),
-    outline = Color(0xFF3A4A42),
+    surfaceContainerLowest = Color(0xFF21170F),
+    surfaceContainerLow = Color(0xFF302116),
+    surfaceContainer = Color(0xFF3A2A1A),
+    surfaceContainerHigh = Color(0xFF493527),
+    surfaceContainerHighest = Color(0xFF574130),
+    inverseSurface = Color(0xFFFFF8F0),
+    inverseOnSurface = Color(0xFF3A2A1A),
+    inversePrimary = Color(0xFF6B4226),
+    tertiary = Color(0xFFD2B48C),
+    primary = Color(0xFFF2AB68),
+    onPrimary = Color(0xFF3A2A1A),
+    primaryContainer = Color(0xFF543823),
+    onPrimaryContainer = Color(0xFFFFE4C5),
+    secondary = Color(0xFFD2B48C),
+    onSecondary = Color(0xFF3A2A1A),
+    secondaryContainer = Color(0xFF573C22),
+    onSecondaryContainer = Color(0xFFFFE5C7),
+    background = Color(0xFF241A13),
+    onBackground = Color(0xFFFFF8F0),
+    surface = Color(0xFF3A2A1A),
+    onSurface = Color(0xFFFFF8F0),
+    surfaceVariant = Color(0xFF493527),
+    onSurfaceVariant = Color(0xFFE1C7AD),
+    outline = Color(0xFF70523C),
     error = Color(0xFFFFB4A8),
     onError = Color(0xFF3A0A06),
     errorContainer = Color(0xFF5C1A14),
@@ -68,27 +87,27 @@ object AppColors {
     val green: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
     val greenDeep: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.onPrimaryContainer
     val greenSoft: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primaryContainer
-    val gold: Color @Composable @ReadOnlyComposable get() = if (isDark) MaterialTheme.colorScheme.secondary else Color(0xFF795600)
+    val gold: Color @Composable @ReadOnlyComposable get() = if (isDark) MaterialTheme.colorScheme.secondary else Color(0xFF774313)
     val goldSoft: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.secondaryContainer
     val danger: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.error
     val dangerSoft: Color @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.errorContainer
 
     /** hero / 计时页的浅绿顶渐变起点，深色下自动换成深底，不再写死浅色。 */
     val mintWash: Color @Composable @ReadOnlyComposable
-        get() = if (isDark) Color(0xFF202B19) else Color(0xFFF3F9E9)
+        get() = if (isDark) Color(0xFF3A2A1A) else Color(0xFFFFF8F0)
 
     /** 计时圆环的底槽色。 */
     val ringTrack: Color @Composable @ReadOnlyComposable
-        get() = if (isDark) Color(0xFF25332C) else Color(0xFFE3EEE7)
+        get() = if (isDark) Color(0xFF58402C) else Color(0xFFF5EDE3)
 
-    /** 社区 hero 的深绿渐变（两种主题共用，本来就是深色）。 */
+    /** 社区封面的摩尼棕渐变（两种主题共用，本来就是深色）。 */
     val heroGradient: List<Color>
         @Composable @ReadOnlyComposable
-        get() = listOf(Color(0xFF427A3D), Color(0xFF32613A), Color(0xFF496B32))
+        get() = listOf(Color(0xFF8B5E3C), Color(0xFF6B4226), Color(0xFF52331F))
 
-    /** 图标块的“禁用”底色，浅色是灰，深色是深灰。 */
+    /** 禁用图标使用暖灰白或深棕。 */
     val tileOff: Color @Composable @ReadOnlyComposable
-        get() = if (isDark) Color(0xFF2A322D) else Color(0xFFF1F2F4)
+        get() = if (isDark) Color(0xFF4B3829) else Color(0xFFF5EDE3)
 }
 
 /** 当前是不是深色主题；只给 AppColors 内部和需要按主题分叉的少数页面用。 */

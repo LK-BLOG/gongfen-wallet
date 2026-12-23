@@ -462,9 +462,9 @@ private fun WalletHomeHeader(
         }.getOrNull()
     }
     val background = AppColors.bg
-    val panelTop = if (isDark) Color(0xFF354430) else Color(0xFFE1EED6)
-    val panelBottom = if (isDark) Color(0xFF303F2B) else Color(0xFFD8E8CD)
-    val balanceInk = if (isDark) Color(0xFFD7E8D2) else AppColors.ink
+    val panelTop = if (isDark) Color(0xFF533823) else Color(0xFFD2B48C)
+    val panelBottom = if (isDark) Color(0xFF3A2A1A) else Color(0xFFFFF1DE)
+    val balanceInk = if (isDark) Color(0xFFFFF8F0) else AppColors.ink
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val coverWidth = maxWidth
         val scale = (coverWidth / 406.dp).coerceIn(0.78f, 1.35f)
@@ -512,7 +512,7 @@ private fun WalletHomeHeader(
                             contentScale = ContentScale.Crop
                         )
                         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
-                            0f to panelTop.copy(alpha = 0.37f), 0.62f to panelTop.copy(alpha = 0.64f), 1f to panelBottom
+                            0f to panelTop.copy(alpha = 0.89f), 0.62f to panelBottom.copy(alpha = 0.95f), 1f to panelBottom
                         )))
                     }
                 }
@@ -523,7 +523,7 @@ private fun WalletHomeHeader(
                     stretch >= 62.64.dp -> "松开同步"
                     stretch > 8.dp -> "下拉同步"
                     else -> "当前余额 · $currency"
-                }, modifier = Modifier.weight(1f), color = AppColors.muted, fontSize = 13.sp)
+                }, modifier = Modifier.weight(1f), color = balanceInk, fontSize = 13.sp)
                     Spacer(Modifier.weight(1f))
                     TierBadge(tier)
                 }

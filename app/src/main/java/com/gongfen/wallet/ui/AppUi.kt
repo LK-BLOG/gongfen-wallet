@@ -928,7 +928,8 @@ private fun TimerFullScreen(vm: WalletViewModel) {
                 onClick = { if (timer.paused) vm.resumeTimer() else vm.pauseTimer() },
                 modifier = Modifier.weight(1.4f).height(58.dp),
                 shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.buttonColors(containerColor = if (timer.paused) AppColors.green else AppColors.ink)
+                colors = ButtonDefaults.buttonColors(containerColor = if (timer.paused) AppColors.green else AppColors.ink,
+                    contentColor = if (timer.paused) MaterialTheme.colorScheme.onPrimary else AppColors.bg)
             ) {
                 Icon(if (timer.paused) Icons.Filled.PlayArrow else Icons.Filled.Pause, null)
                 Spacer(Modifier.width(6.dp))

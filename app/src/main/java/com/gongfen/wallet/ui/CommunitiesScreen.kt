@@ -169,11 +169,11 @@ fun CommunitiesScreen(vm: WalletViewModel) {
 
 private fun communityColors(seed: String): List<Color> {
     val palettes = listOf(
-        listOf(Color(0xFF137A56), Color(0xFF0F6B4E)),
-        listOf(Color(0xFF63D6B0), Color(0xFF35A985)),
-        listOf(Color(0xFF82DCC0), Color(0xFF4FB79A)),
-        listOf(Color(0xFF3FBE96), Color(0xFF238E70)),
-        listOf(Color(0xFF9BE7CF), Color(0xFF5FC7A8))
+        listOf(Color(0xFF8B5E3C), Color(0xFF6B4226)),
+        listOf(Color(0xFFA46739), Color(0xFF6C3921)),
+        listOf(Color(0xFF89513B), Color(0xFF5A352A)),
+        listOf(Color(0xFF91633F), Color(0xFF593A22)),
+        listOf(Color(0xFF855B42), Color(0xFF483021))
     )
     return palettes[Math.floorMod(seed.hashCode(), palettes.size)]
 }
