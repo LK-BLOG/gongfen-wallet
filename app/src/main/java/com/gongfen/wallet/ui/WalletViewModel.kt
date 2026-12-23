@@ -169,6 +169,7 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun joinCommunity(code: String) {
+        if (timerStore.snapshot().running) { snack("请先结束计时，未付款的工时会保留"); return }
         val current = _identity.value
         if (current == null) {
             snack("先完成首次加入")
@@ -211,6 +212,7 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun switchCommunity(teamId: String) {
+        if (timerStore.snapshot().running) { snack("请先结束计时，未付款的工时会保留"); return }
         val app = getApplication<WalletApp>()
         if (app.openCommunity(teamId)) {
             getApplication<Application>().getSharedPreferences("navigation", 0).edit()
@@ -568,28 +570,37 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
             snack("时长为 0，已取消")
             return
         }
-        val payers = snap.payerIds.mapNotNull { id -> members.value.firstOrNull { it.userId == id } }
-        if (payers.isEmpty() || payers.size != snap.payerIds.size) {
-            snack("老板不在团队里，工资发不出")
-            return
-        }
         if (!settlingWork.compareAndSet(false, true)) return
         viewModelScope.launch {
-            val result = repo.createWorkPayment(identity, snap, payers)
-            val error = result.exceptionOrNull()
-            if (error != null) {
-                snack(error.message ?: "结算失败")
+            val row = runCatching { repo.finishWork(identity, snap) }.getOrElse {
+                snack("保存失败，计时仍保留，请重试")
                 return@launch
             }
             container.timer.stop()
             _timer.value = timerStore.snapshot()
             warnedSession = 0L
-            SoundFx.play(getApplication(), Sfx.SUCCESS)
-            _success.value = SuccessInfo("工时结算", snap.pointsMilli, payers.joinToString("、") { it.name }, snap.jobName)
-            _stack.value = listOf(Route(R.HOME))
-            snack("工资已按份数分给 ${payers.size} 个老板")
-            SyncScheduler.requestImmediate(getApplication())
+            _stack.value = listOf(Route(R.JOBS))
+            paySavedWork(identity, row)
         }.invokeOnCompletion { settlingWork.set(false) }
+    }
+
+    fun retryWork(row: WorkSessionEntity) {
+        val identity = _identity.value ?: return
+        if (!settlingWork.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            paySavedWork(identity, row)
+        }.invokeOnCompletion { settlingWork.set(false) }
+    }
+
+    private suspend fun paySavedWork(identity: IdentityData, row: WorkSessionEntity) {
+        repo.settleWork(identity, row.id)
+            .onSuccess {
+                snack("工时已结算 · ${Amounts.format(row.pointsMilli)} ${_currencyName.value}")
+                SyncScheduler.requestImmediate(getApplication())
+            }
+            .onFailure {
+                snack("已保留待结算工时 · " + (it.message ?: "请稍后重试"))
+            }
     }
 
     // ---------------- 转账 ----------------
@@ -690,6 +701,15 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
                     snack("已领取")
                 }
                 .onFailure { snack(it.message ?: "领取失败") }
+        }
+    }
+
+    fun releaseTask(claim: TaskClaimEntity) {
+        val identity = _identity.value ?: return
+        viewModelScope.launch {
+            taskRepo.release(identity, claim)
+                .onSuccess { snack("已放弃任务，名额已释放") }
+                .onFailure { snack(it.message ?: "放弃失败，请刷新任务") }
         }
     }
 

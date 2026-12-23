@@ -352,7 +352,7 @@ async function handleTasks(req: Request, env: Env, user: UserRecord, teamId: str
     });
     return new Response(await res.text(), { status: res.status, headers: JSON_HEADERS });
   }
-  const match = taskPath.match(/^\/([^/]+)\/(claim|complete|settle|cancel)$/);
+  const match = taskPath.match(/^\/([^/]+)\/(claim|release|complete|settle|cancel)$/);
   if (req.method === "POST" && match) {
     const taskId = decodeURIComponent(match[1]);
     const action = match[2];
@@ -733,9 +733,24 @@ export class TaskBoard {
         if (task.claims.length >= task.requiredPeople) {
           return json({ ok: false, error: "任务已领满" }, 409);
         }
-        task.claims.push({ userId, claimedAt: Date.now(), completedAt: 0, settledAt: 0, settlementId: "" });
+        task.claims.push({ userId, claimedAt: Math.max(Date.now(), task.updatedAt + 1), completedAt: 0, settledAt: 0, settlementId: "" });
         if (task.claims.length >= task.requiredPeople) task.status = "FULL";
-        task.updatedAt = Date.now();
+        task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
+        await this.putTask(task);
+        return json({ ok: true, task });
+      }
+
+      if (path === "/release") {
+        const index = task.claims.findIndex((c: any) => c.userId === body.userId);
+        if (index < 0) return json({ ok: true, task });
+        const claim = task.claims[index];
+        if (claim.completedAt || claim.settledAt || task.status === "CANCELLED" ||
+            task.status === "COMPLETED" || claim.claimedAt !== body.claimedAt) {
+          return json({ ok: false, error: "领取状态已变化，请刷新任务" }, 409);
+        }
+        task.claims.splice(index, 1);
+        task.status = "OPEN";
+        task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
         await this.putTask(task);
         return json({ ok: true, task });
       }
@@ -744,7 +759,7 @@ export class TaskBoard {
         const claim = task.claims.find((c: any) => c.userId === String(body.userId ?? ""));
         if (!claim) return json({ ok: false, error: "你没领这个任务" }, 403);
         if (!claim.completedAt) claim.completedAt = Date.now();
-        task.updatedAt = Date.now();
+        task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
         await this.putTask(task);
         return json({ ok: true, task });
       }
@@ -767,7 +782,7 @@ export class TaskBoard {
         claim.settlementId = String(body.settlementId ?? "");
         claim.settlementMilli = Number(body.settlementMilli ?? 0);
         claim.settlementMinutes = Number(body.settlementMinutes ?? 0);
-        task.updatedAt = Date.now();
+        task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
         if (task.claims.length === task.requiredPeople && task.claims.every((c: any) => c.settledAt > 0)) task.status = "COMPLETED";
         await this.putTask(task);
         return json({ ok: true, task });
@@ -779,7 +794,7 @@ export class TaskBoard {
         }
         if (task.claims.length > 0) return json({ ok: false, error: "已经有人领取，不能撤回" }, 409);
         task.status = "CANCELLED";
-        task.updatedAt = Date.now();
+        task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
         await this.putTask(task);
         return json({ ok: true, task });
       }

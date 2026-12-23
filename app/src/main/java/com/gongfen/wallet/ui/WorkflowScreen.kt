@@ -417,12 +417,24 @@ private fun ClaimActions(task: TaskEntity, claim: TaskClaimEntity, currency: Str
             style = MaterialTheme.typography.bodySmall
         )
         claim.completedAt > 0 -> Text("已完成，等待发布者结算", color = AppColors.gold, fontWeight = FontWeight.SemiBold)
-        else -> Button(
-            onClick = { vm.completeTask(task.id) },
-            shape = RoundedCornerShape(50),
-            colors = ButtonDefaults.buttonColors(containerColor = AppColors.green),
-            modifier = Modifier.fillMaxWidth()
-        ) { Text("完成任务") }
+        else -> {
+            var confirm by remember(task.id, claim.claimedAt) { mutableStateOf(false) }
+            Column(Modifier.fillMaxWidth()) {
+                Button(onClick = { vm.completeTask(task.id) }, modifier = Modifier.fillMaxWidth()) { Text("完成任务") }
+                TextButton(onClick = { confirm = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("放弃领取", color = AppColors.danger)
+                }
+            }
+            if (confirm) AlertDialog(
+                onDismissRequest = { confirm = false },
+                title = { Text("放弃领取「${task.title}」？") },
+                text = { Text("名额会开放给其他成员，你将无法凭这次领取结算。已做完请选“完成任务”。") },
+                confirmButton = { TextButton(onClick = { confirm = false; vm.releaseTask(claim) }) {
+                    Text("确认放弃", color = AppColors.danger)
+                } },
+                dismissButton = { TextButton(onClick = { confirm = false }) { Text("保留任务", color = AppColors.greenDeep) } }
+            )
+        }
     }
 }
 

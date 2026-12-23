@@ -944,6 +944,8 @@ fun JobsScreen(vm: WalletViewModel) {
     val currency by vm.currencyName.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<JobEntity?>(null) }
     var showAdd by remember { mutableStateOf(false) }
+    val sessions by vm.sessions.collectAsStateWithLifecycle()
+    val unpaid = sessions.filter { it.status == "UNPAID" && it.id == "WORK-${identity?.teamId}-${identity?.userId}-${it.startedAt}" }
     var startJob by remember { mutableStateOf<JobEntity?>(null) }
     val user = identity ?: return
     LazyColumn(
@@ -960,6 +962,24 @@ fun JobsScreen(vm: WalletViewModel) {
                     IconButton(onClick = { showAdd = true }) { Icon(Icons.Outlined.Add, "发布工作") }
                 }
             )
+        }
+        if (unpaid.isNotEmpty()) item {
+            Text("待结算 · ${unpaid.size} 笔", color = AppColors.gold, fontWeight = FontWeight.Bold)
+            Text("工时已保存，尚未计入余额。付款方额度恢复后可重试，不影响继续开工。",
+                color = AppColors.muted, style = MaterialTheme.typography.bodySmall)
+        }
+        items(unpaid, key = { "unpaid-" + it.id }) { row ->
+            val ids = remember(row.payerIdsJson) {
+                runCatching { com.gongfen.wallet.data.JsonCodec.json.decodeFromString<List<String>>(row.payerIdsJson) }
+                    .getOrDefault(emptyList())
+            }
+            CardBox {
+                Text("${row.jobName} · ${Amounts.format(row.pointsMilli)} $currency", fontWeight = FontWeight.Bold)
+                Text(dateFmt.format(Date(row.endedAt)) + " · " +
+                    com.gongfen.wallet.timer.TimeMath.formatDuration(row.activeMs), color = AppColors.muted)
+                Text("付款人：" + ids.joinToString("、") { id -> members.find { it.userId == id }?.name ?: id })
+                OutlinedButton(onClick = { vm.retryWork(row) }) { Text("重试结算", color = AppColors.greenDeep) }
+            }
         }
         items(jobs, key = { it.id }) { job ->
             Surface(color = AppColors.card, shape = RoundedCornerShape(18.dp), modifier = Modifier.clickable { editing = job }) {

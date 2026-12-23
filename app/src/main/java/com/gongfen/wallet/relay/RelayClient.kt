@@ -114,6 +114,9 @@ class RelayClient {
     suspend fun claimTask(identity: IdentityData, taskId: String): Result<Unit> =
         post(identity, "/v1/tasks/$taskId/claim", "{}").map { }
 
+    suspend fun releaseTask(identity: IdentityData, taskId: String, claimedAt: Long): Result<Unit> =
+        post(identity, "/v1/tasks/$taskId/release", JsonCodec.json.encodeToString(mapOf("claimedAt" to claimedAt))).map { }
+
     suspend fun completeTask(identity: IdentityData, taskId: String): Result<Unit> =
         post(identity, "/v1/tasks/$taskId/complete", "{}").map { }
 

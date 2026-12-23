@@ -131,59 +131,54 @@ class WalletRepository(
 
     // ---------------- 零和交易 ----------------
 
-    suspend fun createWorkPayment(
-        identity: IdentityData,
-        snapshot: TimerSnapshot,
-        payers: List<TeamMemberEntity>
-    ): Result<LedgerOpEntity> {
-        if (identity.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包，不能打工"))
-        val total = snapshot.pointsMilli
-        if (total <= 0) return Result.failure(IllegalArgumentException("本次时长为 0"))
-        val validPayers = payers.filter { it.userId != identity.userId && !it.isAdmin && it.encPub.isNotBlank() }
-        if (validPayers.isEmpty() || validPayers.distinctBy { it.userId }.size != payers.size)
-            return Result.failure(IllegalArgumentException("付款成员缺失、重复或无法收信，工时已保留"))
-        val shares = LedgerMath.split(total, validPayers.size)
-        val participants = buildList {
-            add(LedgerParticipant(identity.userId, identity.name, total))
-            validPayers.forEachIndexed { index, payer ->
-                add(LedgerParticipant(payer.userId, payer.name, -shares[index]))
-            }
+    // Save the exact timer and payer order before releasing the active timer.
+    suspend fun finishWork(identity: IdentityData, snapshot: TimerSnapshot): WorkSessionEntity {
+        require(!identity.isAdmin && snapshot.pointsMilli > 0 && snapshot.payerIds.isNotEmpty())
+        val id = "WORK-${identity.teamId}-${identity.userId}-${snapshot.sessionStartedAt}"
+        return db.withTransaction {
+            db.sessionDao().byId(id)?.let { return@withTransaction it }
+            val row = WorkSessionEntity(
+                id = id, jobId = snapshot.jobId, jobName = snapshot.jobName, emoji = snapshot.emoji,
+                rateMilli = snapshot.rateMilli, rateMinutes = snapshot.rateMinutes,
+                payerIdsJson = JsonCodec.json.encodeToString(snapshot.payerIds),
+                startedAt = snapshot.sessionStartedAt, endedAt = System.currentTimeMillis(),
+                activeMs = snapshot.accumulatedMs, pointsMilli = snapshot.pointsMilli, status = "UNPAID"
+            )
+            db.sessionDao().upsert(row)
+            row
         }
-        val session = WorkSessionEntity(
-            jobId = snapshot.jobId,
-            jobName = snapshot.jobName,
-            emoji = snapshot.emoji,
-            rateMilli = snapshot.rateMilli,
-            rateMinutes = snapshot.rateMinutes,
-            payerIdsJson = JsonCodec.json.encodeToString(validPayers.map { it.userId }),
-            startedAt = snapshot.sessionStartedAt,
-            endedAt = System.currentTimeMillis(),
-            activeMs = snapshot.accumulatedMs,
-            pointsMilli = total
-        )
-        val op = LedgerOpEntity(
-            kind = "WORK",
-            title = "工时工资 · ${snapshot.jobName}",
-            note = "老板：" + validPayers.joinToString("、") { it.name },
-            totalMilli = total,
-            participantsJson = JsonCodec.encodeParticipants(participants),
-            jobName = snapshot.jobName,
-            sessionId = session.id,
-            occurredAt = System.currentTimeMillis(),
-            createdBy = identity.userId,
-            status = "SEALED"
-        )
-        return runCatching {
-            db.withTransaction {
-                validPayers.forEachIndexed { index, payer ->
-                    val missing = shortfall(payer.userId, -shares[index])
-                    if (missing > 0) throw CreditException(missing, payer.name)
-                }
-                db.sessionDao().upsert(session)
-                db.ledgerOpDao().insert(op)
-                broadcastOp(identity, op)
-                op
+    }
+
+    suspend fun settleWork(identity: IdentityData, id: String): Result<LedgerOpEntity> = runCatching {
+        db.withTransaction {
+            val row = db.sessionDao().byId(id) ?: error("找不到工时记录")
+            check(!identity.isAdmin && id == "WORK-${identity.teamId}-${identity.userId}-${row.startedAt}")
+            db.ledgerOpDao().byId(id)?.let { return@withTransaction it }
+            check(row.status == "UNPAID" && row.pointsMilli > 0) { "这笔工时已处理" }
+            val ids = JsonCodec.json.decodeFromString<List<String>>(row.payerIdsJson)
+            check(ids.isNotEmpty() && ids.distinct().size == ids.size && identity.userId !in ids)
+            val payers = ids.map { payerId ->
+                db.memberDao().byId(payerId)?.takeIf { !it.isAdmin && it.encPub.isNotBlank() }
+                    ?: error("付款成员缺失，请同步成员后重试")
             }
+            val shares = LedgerMath.split(row.pointsMilli, payers.size)
+            val parts = mutableListOf(LedgerParticipant(identity.userId, identity.name, row.pointsMilli))
+            payers.forEachIndexed { index, payer ->
+                val missing = shortfall(payer.userId, -shares[index])
+                if (missing > 0) throw CreditException(missing, payer.name)
+                parts.add(LedgerParticipant(payer.userId, payer.name, -shares[index]))
+            }
+            val op = LedgerOpEntity(
+                id = id, kind = "WORK", title = "工时工资 · ${row.jobName}",
+                note = "老板：" + payers.joinToString("、") { it.name },
+                totalMilli = row.pointsMilli, participantsJson = JsonCodec.encodeParticipants(parts),
+                jobName = row.jobName, sessionId = row.id, occurredAt = System.currentTimeMillis(),
+                createdBy = identity.userId, status = "SEALED"
+            )
+            db.sessionDao().upsert(row.copy(status = "EARNED"))
+            db.ledgerOpDao().insert(op)
+            broadcastOp(identity, op)
+            op
         }
     }
 

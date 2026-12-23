@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "wrangler dev --local --ip 127.0.0.1 --port 8788",
     "check": "wrangler deploy --dry-run --outdir dist-check",
-    "test": "node test-relay.mjs && node test-tasks.mjs && node test-multiteam.mjs"
+    "test": "node --experimental-strip-types test-task-state.mjs && node test-relay.mjs && node test-tasks.mjs && node test-multiteam.mjs"
   },
   "devDependencies": { "wrangler": "4.133.0" }
 }

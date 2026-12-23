@@ -38,3 +38,19 @@ for (let i = 0; i < 501; i++) {
 }
 const { tasks } = await call("list");
 assert.ok(tasks.some(t => t.taskId === "old" && t.claims.length === 1));
+
+const slot = { taskId: "leave", requiredPeople: 1 };
+await call("create", slot);
+const first = (await call("claim", slot)).task.claims[0];
+const release = { ...slot, claimedAt: first.claimedAt };
+assert.equal((await call("release", release)).task.status, "OPEN");
+await call("release", release);
+await call("claim", slot);
+await call("release", release, 409);
+const current = (await call("claim", slot)).task.claims[0];
+await call("release", { ...slot, claimedAt: current.claimedAt });
+const other = { ...slot, userId: "two" };
+const next = (await call("claim", other)).task.claims[0];
+await call("complete", other);
+await call("release", { ...other, claimedAt: next.claimedAt }, 409);
+assert.equal((await call("claim", other)).task.claims.length, 1);

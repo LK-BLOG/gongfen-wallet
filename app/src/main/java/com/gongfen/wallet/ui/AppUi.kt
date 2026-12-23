@@ -951,9 +951,9 @@ private fun TimerFullScreen(vm: WalletViewModel) {
             onDismissRequest = { showStop = false },
             title = { Text("结束并结算？") },
             text = {
-                Text("本次 ${TimeMath.formatDuration(timer.accumulatedMs)}，工资 ${Amounts.format(timer.pointsMilli)} $currency，由 ${payers.size} 个老板平摊。老板信用不够会拒绝结算并大声提示。")
+                Text("本次 ${TimeMath.formatDuration(timer.accumulatedMs)}，工资 ${Amounts.format(timer.pointsMilli)} $currency，由 ${payers.size} 个老板平摊。如果暂时付不了，工时会存到“工作 → 待结算”，你可以继续开工。")
             },
-            confirmButton = { Button(onClick = { showStop = false; vm.stopTimer() }) { Text("结算") } },
+            confirmButton = { Button(onClick = { showStop = false; vm.stopTimer() }) { Text("结束并结算") } },
             dismissButton = { TextButton(onClick = { showStop = false }) { Text("再干会儿") } }
         )
     }

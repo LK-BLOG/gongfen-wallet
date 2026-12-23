@@ -30,6 +30,9 @@ interface JobDao {
 
 @Dao
 interface SessionDao {
+    @Query("SELECT * FROM sessions WHERE id = :id")
+    suspend fun byId(id: String): WorkSessionEntity?
+
     @Query("SELECT * FROM sessions ORDER BY startedAt DESC")
     fun observe(): Flow<List<WorkSessionEntity>>
 
@@ -172,6 +175,9 @@ interface TaskDao {
 
 @Dao
 interface TaskClaimDao {
+    @Query("DELETE FROM task_claims WHERE taskId = :taskId AND userId = :userId AND claimedAt = :claimedAt AND completedAt = 0 AND settledAt = 0")
+    suspend fun removeUnfinished(taskId: String, userId: String, claimedAt: Long)
+
     @Query("SELECT * FROM task_claims ORDER BY claimedAt DESC")
     fun observe(): Flow<List<TaskClaimEntity>>
 

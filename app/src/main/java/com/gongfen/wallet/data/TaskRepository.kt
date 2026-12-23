@@ -83,6 +83,12 @@ class TaskRepository(private val repo: WalletRepository) {
             val accepted = newTasks.filter { (local[it.id]?.updatedAt ?: Long.MIN_VALUE) <= it.updatedAt }
             val ids = accepted.mapTo(mutableSetOf()) { it.id }
             val prior = db.taskClaimDao().all().associateBy { it.taskId to it.userId }
+            val present = newClaims.mapTo(mutableSetOf()) { it.taskId to it.userId }
+            for ((key, claim) in prior) {
+                if (claim.taskId in ids && key !in present) {
+                    db.taskClaimDao().removeUnfinished(claim.taskId, claim.userId, claim.claimedAt)
+                }
+            }
             db.taskDao().upsertAll(accepted)
             db.taskClaimDao().upsertAll(newClaims.filter { claim ->
                 val before = prior[claim.taskId to claim.userId]
@@ -137,6 +143,14 @@ class TaskRepository(private val repo: WalletRepository) {
             refresh(identity)
             Unit
         }
+    }
+
+    suspend fun release(identity: IdentityData, claim: TaskClaimEntity): Result<Unit> = runCatching {
+        require(identity.userId == claim.userId && claim.completedAt == 0L && claim.settledAt == 0L)
+        repo.relay.releaseTask(identity, claim.taskId, claim.claimedAt).getOrThrow()
+        db.taskClaimDao().removeUnfinished(claim.taskId, claim.userId, claim.claimedAt)
+        refresh(identity)
+        Unit
     }
 
     suspend fun complete(identity: IdentityData, taskId: String): Result<Unit> = runCatching {
