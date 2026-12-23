@@ -588,31 +588,26 @@ export class Mailbox {
       const body = (await req.json()) as any;
       const id = String(body.messageId ?? "");
       if (!id) return json({ ok: false }, 400);
-      const key = `m:${String(body.at ?? Date.now()).padStart(15, "0")}:${id}`;
-      await this.state.storage.put(key, body);
-      // 每个社区独立保留最近 200 条。
-      const all = await this.state.storage.list({ prefix: "m:" });
-      const keys = [...all.entries()]
-        .filter(([, v]) => (v as any).envelope?.header?.teamId === body.envelope.header.teamId)
-        .map(([k]) => k).sort();
-      if (keys.length > 200) await this.state.storage.delete(keys.slice(0, keys.length - 200));
+      const team = encodeURIComponent(body.envelope.header.teamId);
+      const index = "mid:" + team + ":" + id;
+      const key = "queue:" + team + ":" + String(Date.now()).padStart(15, "0") + ":" + id;
+      await this.state.storage.transaction(async tx => {
+        if (await tx.get(index)) return;
+        await tx.put(key, body);
+        await tx.put(index, key);
+      });
       this.broadcast();
       return json({ ok: true });
     }
     if (path === "/list") {
-      const now = Date.now();
-      const all = await this.state.storage.list({ prefix: "m:" });
-      const messages: any[] = [];
-      const stale: string[] = [];
-      for (const [key, value] of all.entries()) {
-        const item = value as any;
-        if (now - Number(item.at ?? 0) > 7 * 86400_000) {
-          stale.push(key);
-        } else if (!item.quarantined && item.envelope?.header?.teamId === req.headers.get("x-gf-team")) {
-          messages.push(item);
-        }
-      }
-      if (stale.length) await this.state.storage.delete(stale);
+      const team = req.headers.get("x-gf-team");
+      if (!team) return json({ ok: false }, 400);
+      const prefix = "queue:" + encodeURIComponent(team) + ":";
+      const batch = await this.state.storage.list({ prefix, limit: 100 });
+      // Include the old, bounded mailbox until its last message is acknowledged.
+      const legacy = await this.state.storage.list({ prefix: "m:" });
+      const messages: any[] = [...legacy.values(), ...batch.values()].filter((item: any) =>
+        !item.quarantined && item.envelope?.header?.teamId === team);
       messages.sort((a, b) => Number(a.at) - Number(b.at));
       return json({ messages: messages.slice(0, 100) });
     }
@@ -620,6 +615,20 @@ export class Mailbox {
       const body = (await req.json()) as any;
       const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
       const all = await this.state.storage.list({ prefix: "m:" });
+      const team = encodeURIComponent(body.teamId);
+      const invalid: string[] = Array.isArray(body.rejected) ? body.rejected : [];
+      await this.state.storage.transaction(async tx => {
+        for (const id of new Set([...ids, ...invalid])) {
+          const index = "mid:" + team + ":" + id;
+          const key = await tx.get<string>(index);
+          if (!key) continue;
+          if (invalid.includes(id)) {
+            const item = await tx.get(key);
+            if (item) await tx.put("quarantine:" + team + ":" + id, item);
+          }
+          await tx.delete([index, key]);
+        }
+      });
       const keys = [...all.entries()].filter(([, v]) => (v as any).envelope?.header?.teamId === body.teamId && ids.includes((v as any).messageId)).map(([k]) => k);
       const rejected: string[] = Array.isArray(body.rejected) ? body.rejected : [];
       for (const [key, value] of all.entries()) {
