@@ -34,10 +34,13 @@
             </intent-filter>
         </activity>
 
-        <provider
-            android:name="androidx.core.content.FileProvider"
-            android:authorities="${applicationId}.files"
+        <service
+            android:name=".timer.TimerService"
             android:exported="false"
-            android:grantUriPermissions="true" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started work timer with ongoing pause and resume controls" />
+        </service>
     </application>
 </manifest>
