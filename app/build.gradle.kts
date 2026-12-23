@@ -24,8 +24,9 @@ android {
         applicationId = "com.gongfen.wallet"
         minSdk = 26
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.1.0"
+        val buildNumber = providers.gradleProperty("walletBuildNumber").orNull?.toInt()
+        versionCode = Math.addExact(45, buildNumber ?: 0)
+        versionName = "0.1.0" + (buildNumber?.let { "-build.$it" } ?: "")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
         manifestPlaceholders["appLabel"] = "工分记"
@@ -34,6 +35,10 @@ android {
 
     buildTypes {
         debug {
+            if (providers.gradleProperty("walletBuildNumber").isPresent) {
+                applicationIdSuffix = ".preview"
+                manifestPlaceholders["appLabel"] = "工分记 Preview"
+            }
             isMinifyEnabled = false
         }
         create("local") {
