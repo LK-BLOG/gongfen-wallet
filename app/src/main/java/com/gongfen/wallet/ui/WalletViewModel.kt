@@ -661,8 +661,12 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             _stack.value = listOf(Route(R.HOME))
-            snack("已在本机记账，待同步 · 转给 ${member.name}")
+            val mail = result.getOrThrow().envelopeId
             SyncScheduler.requestImmediate(getApplication())
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { repo.deliver(identity, mail, fast = true) }
+            }
+            snack("已在本机记账，待同步 · 转给 ${member.name}")
         }.invokeOnCompletion { paying.set(false) }
     }
 
@@ -1096,6 +1100,7 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
         if (!_syncing.compareAndSet(false, true)) return
         viewModelScope.launch {
             try {
+                repo.db.outboxDao().retryFailed()
                 val result = SyncEngine(getApplication()).sync()
                 snack(if (result.error != null) "同步失败：${result.error}" else "发出 ${result.sent} · 收到 ${result.received}")
                 reload()

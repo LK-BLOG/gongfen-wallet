@@ -25,6 +25,8 @@ class RealtimeClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val signals = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private var receiver: Job? = null
     private var socket: WebSocket? = null
     private var loop: Job? = null
     private var active = false
@@ -32,6 +34,17 @@ class RealtimeClient(
     fun start() {
         if (active) return
         active = true
+        receiver = scope.launch {
+            for (signal in signals) {
+                val result = runCatching { SyncEngine(context).sync(mailOnly = true) }.getOrNull()
+                if (!isActive) break
+                if (result == null || result.error != null) {
+                    SyncScheduler.requestImmediate(context)
+                } else if (result.received >= 100) {
+                    signals.trySend(Unit)
+                }
+            }
+        }
         loop = scope.launch {
             while (active && isActive) {
                 val identity = identityProvider() ?: break
@@ -43,6 +56,8 @@ class RealtimeClient(
 
     fun stop() {
         active = false
+        receiver?.cancel()
+        receiver = null
         loop?.cancel()
         loop = null
         socket?.close(1000, "app paused")
@@ -59,7 +74,7 @@ class RealtimeClient(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                SyncScheduler.requestImmediate(context)
+                signals.trySend(Unit)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {

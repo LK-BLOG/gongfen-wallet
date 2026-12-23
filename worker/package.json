@@ -6,6 +6,7 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "dev": "wrangler dev --local --ip 127.0.0.1 --port 8788",
+    "test:memory": "node --experimental-strip-types --test test-task-state.mjs test-durability.mjs && node --experimental-strip-types --import ./test-local-env.mjs test-relay.mjs && node --experimental-strip-types --import ./test-local-env.mjs test-tasks.mjs && node --experimental-strip-types --import ./test-local-env.mjs test-multiteam.mjs",
     "check": "wrangler deploy --dry-run --outdir dist-check",
     "test": "node --experimental-strip-types test-task-state.mjs && node --experimental-strip-types test-durability.mjs && node test-relay.mjs && node test-tasks.mjs && node test-multiteam.mjs"
   },

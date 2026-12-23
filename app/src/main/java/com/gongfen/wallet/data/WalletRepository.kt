@@ -277,12 +277,13 @@ class WalletRepository(
         var mail = ""
         val opJson = JsonCodec.json.encodeToString(op)
         val targets = db.memberDao().all().filter { it.userId != identity.userId && it.encPub.isNotBlank() }
-        for (target in targets) {
+        val profile = CryptoBox.signedProfile(identity)
+        for (target in targets.sortedByDescending { it.userId == recipient }) {
             val payload = EnvelopePayload(
                 opJson = opJson,
                 note = op.title,
                 issuedAt = System.currentTimeMillis(),
-                profile = CryptoBox.signedProfile(identity)
+                profile = profile
             )
             val envelope = buildEnvelope(identity, target.userId, target.encPub, EnvelopeKinds.LEDGER, payload)
             enqueue(envelope, target.userId, EnvelopeKinds.LEDGER)
@@ -709,6 +710,27 @@ class WalletRepository(
         val exists = db.inboxDao().contains(envelopeId) > 0
         if (!exists) db.inboxDao().insert(InboxEntity(envelopeId, kind = kind))
         return !exists
+    }
+
+    private val deliveryLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
+
+    suspend fun deliver(identity: IdentityData, id: String, fast: Boolean = false): Boolean? {
+        val lock = deliveryLocks[id.hashCode() and 31]
+        lock.lock()
+        try {
+            val item = db.outboxDao().pendingById(id, System.currentTimeMillis()) ?: return null
+            val envelope = runCatching { JsonCodec.json.decodeFromString<Envelope>(item.envelopeJson) }.getOrNull()
+            if (envelope != null && envelope.header.teamId == identity.teamId &&
+                envelope.header.from == identity.userId &&
+                relay.sendMail(identity, item.toUserId, envelope).isSuccess) {
+                markOutboxSent(id)
+                return true
+            }
+            if (!fast) retryOutbox(item)
+            return false
+        } finally {
+            lock.unlock()
+        }
     }
 
     suspend fun outboxDue(): List<OutboxEntity> = db.outboxDao().due(System.currentTimeMillis())

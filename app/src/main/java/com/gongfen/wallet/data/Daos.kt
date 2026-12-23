@@ -103,6 +103,15 @@ interface LedgerOpDao {
 
 @Dao
 interface OutboxDao {
+    @Query("SELECT * FROM outbox WHERE id = :id AND status = 'PENDING' AND nextAttemptAt <= :now")
+    suspend fun pendingById(id: String, now: Long): OutboxEntity?
+
+    @Query("SELECT MIN(nextAttemptAt) FROM outbox WHERE status = 'PENDING'")
+    suspend fun nextDue(): Long?
+
+    @Query("UPDATE outbox SET status = 'PENDING', attempts = 0, nextAttemptAt = 0 WHERE status = 'FAILED' AND kind != 'TASK_INTENT'")
+    suspend fun retryFailed()
+
     @Query("SELECT * FROM outbox WHERE status != 'SENT' ORDER BY id")
     suspend fun forBackup(): List<OutboxEntity>
 
@@ -121,7 +130,7 @@ interface OutboxDao {
     @Query("UPDATE outbox SET status = 'RECONCILE' WHERE id = :id AND kind = 'TASK_INTENT'")
     suspend fun reconcile(id: String)
 
-    @Query("SELECT * FROM outbox WHERE status = 'PENDING' AND nextAttemptAt <= :now ORDER BY createdAt ASC LIMIT 100")
+    @Query("SELECT * FROM outbox WHERE status = 'PENDING' AND nextAttemptAt <= :now ORDER BY CASE WHEN kind = 'RECEIPT' THEN 0 ELSE 1 END, createdAt ASC LIMIT 100")
     suspend fun due(now: Long): List<OutboxEntity>
 
     @Query("SELECT COUNT(*) FROM outbox WHERE status = 'PENDING'")

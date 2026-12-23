@@ -27,6 +27,17 @@ object SyncScheduler {
         )
     }
 
+    fun scheduleDue(context: Context, at: Long) {
+        val now = System.currentTimeMillis()
+        val target = maxOf(now + 1000L, at)
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInitialDelay(target - now, TimeUnit.MILLISECONDS)
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "gongfen-due-${target / 1000L}", ExistingWorkPolicy.KEEP, request)
+    }
+
     fun requestImmediate(context: Context) {
         val request = OneTimeWorkRequestBuilder<SyncWorker>()
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
@@ -43,6 +54,11 @@ class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorke
             throw e
         } catch (_: Exception) {
             return Result.retry()
+        }
+        val app = applicationContext as com.gongfen.wallet.WalletApp
+        val next = app.container.database.outboxDao().nextDue()
+        if (result.error == null && (next != null || result.received >= 100)) {
+            SyncScheduler.scheduleDue(app, if (result.received >= 100) 0L else next ?: 0L)
         }
         val error = result.error ?: return Result.success()
         return when {

@@ -10,6 +10,9 @@ import com.gongfen.wallet.data.IdentityData
 import com.gongfen.wallet.data.JsonCodec
 import com.gongfen.wallet.data.TeamMemberEntity
 import kotlinx.serialization.encodeToString
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 class SyncEngine(context: android.content.Context) {
     private val container = (context.applicationContext as WalletApp).container
@@ -18,12 +21,12 @@ class SyncEngine(context: android.content.Context) {
 
     data class SyncResult(val sent: Int, val received: Int, val applied: Int, val error: String? = null)
 
-    suspend fun sync(): SyncResult {
+    suspend fun sync(mailOnly: Boolean = false): SyncResult {
         val identity = repo.identityStore.load() ?: return SyncResult(0, 0, 0)
         var sent = 0
         var received = 0
         var applied = 0
-        runCatching {
+        if (!mailOnly) runCatching {
             relay.register(identity, CryptoBox.recoveryHash(identity.recoveryCode)).getOrThrow()
         }.onFailure {
             return SyncResult(0, 0, 0, it.message ?: "无法连接中转")
@@ -31,11 +34,10 @@ class SyncEngine(context: android.content.Context) {
 
         // 工作目录允许所有成员发布，所以所有角色都下载最新目录。
         runCatching { repo.downloadCatalog(identity) }
-        container.taskRepository.resumeSettlements(identity)
         var retry = false
-        sent += flushOutbox(identity) { retry = true }
 
         val mails = runCatching { relay.fetchMail(identity).getOrThrow() }.getOrElse {
+            if (!mailOnly) sent += flushOutbox(identity) { retry = true }
             return SyncResult(sent, 0, 0, it.message ?: "拉取失败")
         }
         received = mails.count { it.envelope.header.teamId == identity.teamId }
@@ -73,6 +75,11 @@ class SyncEngine(context: android.content.Context) {
             }
         }
         if (relay.ack(identity, ackIds, rejected).isFailure) retry = true
+        if (mailOnly) {
+            sent += flushOutbox(identity, receiptsOnly = true) { retry = true }
+            return SyncResult(sent, received, applied, if (retry) "部分消息待重试" else null)
+        }
+        container.taskRepository.resumeSettlements(identity)
         sent += flushOutbox(identity) { retry = true }
         runCatching { container.taskRepository.refresh(identity) }
         val backup = repo.backup(identity, automatic = true)
@@ -81,22 +88,15 @@ class SyncEngine(context: android.content.Context) {
         return SyncResult(sent, received, applied, if (retry) "部分消息待重试" else null)
     }
 
-    private suspend fun flushOutbox(identity: IdentityData, onFailure: () -> Unit): Int {
+    private suspend fun flushOutbox(identity: IdentityData, receiptsOnly: Boolean = false, onFailure: () -> Unit): Int {
         var sent = 0
-        for (item in repo.outboxDue()) {
-            val envelope = runCatching { JsonCodec.json.decodeFromString<Envelope>(item.envelopeJson) }.getOrNull()
-            if (envelope == null) {
-                repo.retryOutbox(item)
-                onFailure()
-                continue
-            }
-            if (relay.sendMail(identity, item.toUserId, envelope).isSuccess) {
-                repo.markOutboxSent(item.id)
-                sent++
-            } else {
-                repo.retryOutbox(item)
-                onFailure()
-            }
+        val groups = repo.outboxDue().filter { !receiptsOnly || it.kind == EnvelopeKinds.RECEIPT }.groupBy { it.toUserId }.values
+        for (batch in groups.chunked(4)) {
+            val results = coroutineScope {
+                batch.map { items -> async { items.map { repo.deliver(identity, it.id) } } }.awaitAll()
+            }.flatten()
+            sent += results.count { it == true }
+            if (results.any { it == false }) onFailure()
         }
         return sent
     }
