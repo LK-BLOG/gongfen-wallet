@@ -7,6 +7,7 @@ import com.gongfen.wallet.crypto.EnvelopeKinds
 import com.gongfen.wallet.relay.RelayClient
 import com.gongfen.wallet.timer.TimerSnapshot
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 
 class CreditException(val shortfallMilli: Long, val payerName: String) :
@@ -385,24 +386,11 @@ class WalletRepository(
 
     suspend fun catalogJson(): String = JsonCodec.json.encodeToString(catalogSnapshot())
 
-    /**
-     * 云端目录 -> 本地。
-     *
-     * 以前这里无脑把 teamName / pointsName / coverImage 覆盖成本地值，
-     * 于是"刚改完名字还没上传成功 / 上传了但被另一台设备用旧版本盖掉"时，
-     * 下一次打开就会看到名字从新的变回旧的。
-     *
-     * 现在只有【云端版本号 > 本地记录的云端版本号】才算"云端确实更新了"，
-     * 否则一律保本地；而本地刚改过的字段（stamp 比云端版本新）也不接受覆盖。
-     */
-    suspend fun applyCatalog(identity: IdentityData, plainJson: String): Boolean = runCatching {
-        val payload = JsonCodec.json.decodeFromString<CatalogPayload>(plainJson)
-        if (payload.resetAt > teamPrefs.resetAt) {
-            applyReset(payload.resetAt)
-        }
-        // 目录是“全量快照”，但成员表里的开荒元老、加入时间、最后在线这些字段是
-        // 由管理员在客户端维护的本地权威值，快照里可能是旧的甚至缺失。
-        // 改成 upsert + 按 id 对账删除：快照里不再出现的人才是真的被移除了。
+    private val catalogLock = kotlinx.coroutines.sync.Mutex()
+
+    // Only the admin-only relay catalog can request removals. An invite cannot.
+    internal suspend fun mergeDirectory(identity: IdentityData, payload: CatalogPayload, fromRelay: Boolean): Boolean {
+        if (payload.version <= teamPrefs.cloudVersion) return false
         val incomingIds = payload.members.map { it.userId }.toSet()
         db.withTransaction {
             db.jobDao().upsertAll(
@@ -430,21 +418,31 @@ class WalletRepository(
                     )
                 )
             }
-            val stale = db.memberDao().all().map { it.userId }.filter { it !in incomingIds }
-            for (id in stale) db.memberDao().deleteById(id)
+            if (fromRelay) {
+                for (id in payload.removedMemberIds) {
+                    if (id != identity.userId && id != identity.adminId && id !in incomingIds) {
+                        db.memberDao().deleteById(id)
+                    }
+                }
+            }
         }
+        return true
+    }
 
-        // ---- 文本字段：按"云端版本 vs 本地写入时间"决定谁赢 ----
-        val cloudVersion = teamPrefs.cloudVersion
-        val incomingIsNewer = payload.version > cloudVersion
+    suspend fun applyCatalog(identity: IdentityData, plainJson: String, fromRelay: Boolean = false): Boolean =
+        catalogLock.withLock { runCatching { applyNewCatalog(identity, plainJson, fromRelay) }.getOrDefault(false) }
 
+    private suspend fun applyNewCatalog(identity: IdentityData, plainJson: String, fromRelay: Boolean): Boolean {
+        val payload = JsonCodec.json.decodeFromString<CatalogPayload>(plainJson)
+        if (!mergeDirectory(identity, payload, fromRelay)) return true
+        if (payload.resetAt > teamPrefs.resetAt) applyReset(payload.resetAt)
         val newTeamName = MergeRules.pick(
             local = teamPrefs.teamName,
             localVersion = teamPrefs.teamNameStamp,
             remote = payload.teamName,
             remoteVersion = payload.version
         )
-        if (newTeamName != teamPrefs.teamName && (incomingIsNewer || newTeamName == payload.teamName)) {
+        if (newTeamName != teamPrefs.teamName) {
             teamPrefs.putStamped("team_name", newTeamName, payload.version)
         }
 
@@ -459,17 +457,16 @@ class WalletRepository(
             teamPrefs.putStamped("points_name", newPointsName, payload.version)
         }
         // 加入码：云端有值且更新才覆盖，本地为空才补
-        if (payload.pointsCode.isNotBlank() && (incomingIsNewer || teamPrefs.pointsCode.isBlank())) {
+        if (payload.pointsCode.isNotBlank()) {
             teamPrefs.pointsCode = payload.pointsCode
         }
 
         // 背景图：允许"云端删除"传播，但本地刚改过的不接受覆盖
-        val incomingCoverIsNewer = incomingIsNewer && payload.version > teamPrefs.coverStamp
+        val incomingCoverIsNewer = payload.version > teamPrefs.coverStamp
         if (incomingCoverIsNewer) {
             teamPrefs.putStamped("cover_image", payload.coverImage, payload.version)
         }
 
-        if (incomingIsNewer) teamPrefs.cloudVersion = payload.version
 
         selfMember(identity)
         normalizeJobUnits()
@@ -483,8 +480,9 @@ class WalletRepository(
                 catalogVersion = maxOf(identity.catalogVersion, payload.version)
             )
         )
-        true
-    }.getOrDefault(false)
+        teamPrefs.cloudVersion = maxOf(teamPrefs.cloudVersion, payload.version)
+        return true
+    }
 
     suspend fun uploadCatalog(identity: IdentityData): Result<Unit> {
         // 先把当前要上传的内容打个版本号，和 payload 保持一致。
@@ -511,7 +509,7 @@ class WalletRepository(
             val aad = "gongfen-catalog-v1:${identity.teamId}"
             val plain = CryptoBox.symmetricOpen(identity.teamKey, ciphertext, aad)
                 ?: error("工作目录解密失败")
-            applyCatalog(identity, plain)
+            applyCatalog(identity, plain, fromRelay = true)
         }
 
     suspend fun buildInvite(identity: IdentityData, requestedCode: String? = null): Pair<String, InvitePayload> {

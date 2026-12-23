@@ -46,24 +46,33 @@ object SyncScheduler {
     }
 }
 
+internal enum class SyncOutcome { SUCCESS, RETRY, FAILURE }
+
+internal fun syncOutcome(result: SyncEngine.SyncResult): SyncOutcome {
+    val error = result.error ?: return SyncOutcome.SUCCESS
+    return if (result.configurationError || Regex("""HTTP (401|403):""").containsMatchIn(error))
+        SyncOutcome.FAILURE else SyncOutcome.RETRY
+}
+
 class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val result = try {
-            SyncEngine(applicationContext).sync()
+        return try {
+            val result = SyncEngine(applicationContext).sync()
+            val outcome = syncOutcome(result)
+            if (outcome == SyncOutcome.FAILURE) return Result.failure()
+            val app = applicationContext as WalletApp
+            val next = app.container.database.outboxDao().nextDue()
+            if (outcome == SyncOutcome.SUCCESS && result.received >= 100) {
+                SyncScheduler.scheduleDue(app, 0L)
+            } else if (next != null && (outcome == SyncOutcome.SUCCESS || next > System.currentTimeMillis())) {
+                // Already-due failures use WorkManager backoff, never a one-second retry loop.
+                SyncScheduler.scheduleDue(app, next)
+            }
+            if (outcome == SyncOutcome.RETRY) Result.retry() else Result.success()
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
-            return Result.retry()
-        }
-        val app = applicationContext as com.gongfen.wallet.WalletApp
-        val next = app.container.database.outboxDao().nextDue()
-        if (result.error == null && (next != null || result.received >= 100)) {
-            SyncScheduler.scheduleDue(app, if (result.received >= 100) 0L else next ?: 0L)
-        }
-        val error = result.error ?: return Result.success()
-        return when {
-            error.startsWith("HTTP 401:") || error.startsWith("HTTP 403:") -> Result.failure()
-            else -> Result.retry()
+            Result.retry()
         }
     }
 }

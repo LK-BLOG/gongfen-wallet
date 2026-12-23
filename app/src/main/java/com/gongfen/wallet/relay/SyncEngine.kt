@@ -1,6 +1,7 @@
 package com.gongfen.wallet.relay
 
 import androidx.room.withTransaction
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import com.gongfen.wallet.WalletApp
 import com.gongfen.wallet.crypto.CryptoBox
 import com.gongfen.wallet.crypto.EnvelopeKinds
@@ -19,10 +20,14 @@ class SyncEngine(context: android.content.Context) {
     private val repo = container.repository
     private val relay = repo.relay
 
-    data class SyncResult(val sent: Int, val received: Int, val applied: Int, val error: String? = null)
+    data class SyncResult(val sent: Int, val received: Int, val applied: Int, val error: String? = null, val configurationError: Boolean = false)
 
     suspend fun sync(mailOnly: Boolean = false): SyncResult {
         val identity = repo.identityStore.load() ?: return SyncResult(0, 0, 0)
+        val endpoint = relay.baseUrl(identity).toHttpUrlOrNull()
+        if (endpoint == null || endpoint.host.endsWith(".invalid")) {
+            return SyncResult(0, 0, 0, "请配置有效的中转地址", configurationError = true)
+        }
         var sent = 0
         var received = 0
         var applied = 0

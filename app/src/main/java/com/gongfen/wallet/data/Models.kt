@@ -375,6 +375,7 @@ data class CatalogPayload(
     val currencyName: String = Defaults.CURRENCY,
     val jobs: List<JobSnapshot> = emptyList(),
     val members: List<MemberSnapshot> = emptyList(),
+    val removedMemberIds: Set<String> = emptySet(),
     val resetAt: Long = 0,
     val pointsName: String = "",
     val pointsCode: String = "",
