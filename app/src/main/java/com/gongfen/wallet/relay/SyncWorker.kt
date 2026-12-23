@@ -1,6 +1,7 @@
 package com.gongfen.wallet.relay
 
 import android.content.Context
+import com.gongfen.wallet.WalletApp
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
