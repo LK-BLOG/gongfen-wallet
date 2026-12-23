@@ -44,26 +44,26 @@ class TaskSettleCreditTest {
 
     @Test
     fun `最后一个待结算的人必须能把剩余预算结清`() {
-        // 发布者只有 1000（余额 0 + 新人信用 0 假设给了 1000），两个人各要 1000。
+        // Posted payments are included in balance. Only pending payments are reserved.
         val balance = 1_000_000L
         val credit = 0L
-        // 第一人：不是最后一个，按份额校验，份额约等于 1000*1000/2000=500，能过。
+        // No previous reservation for the first payment.
         val firstShort = TaskRules.settleShortfall(
             balance = balance,
             creditLimit = credit,
             alreadySpentMilli = 0,
-            alreadyReservedMilli = reward,
+            alreadyReservedMilli = 0L,
             minutesShare = 30,
             amountShare = 500_000L,
             lastClaimant = false
         )
         assertEquals(0, firstShort)
-        // 第二人：结算完只剩 500，但还欠别人 1000（reserved），不能装作没事。
+        // After 500 posted and another 500 reserved, no available balance remains.
         val secondShort = TaskRules.settleShortfall(
-            balance = balance,
+            balance = balance - 500_000L,
             creditLimit = credit,
             alreadySpentMilli = 500_000L,
-            alreadyReservedMilli = reward,
+            alreadyReservedMilli = 500_000L,
             minutesShare = 30,
             amountShare = 500_000L,
             lastClaimant = true
@@ -89,15 +89,24 @@ class TaskSettleCreditTest {
     @Test
     fun `已花掉的钱会挤占剩余额度`() {
         val short = TaskRules.settleShortfall(
-            balance = 100_000L,
+            balance = -100_000L, // 100 before spending 200
             creditLimit = 0L,
             alreadySpentMilli = 200_000L,
-            alreadyReservedMilli = 100_000L,
+            alreadyReservedMilli = 0L,
             minutesShare = 60,
             amountShare = 100_000L,
             lastClaimant = true
         )
         assertEquals(200_000L, short)
+    }
+
+    @Test
+    fun postedPaymentsAreNotSubtractedTwice() {
+        assertEquals(0L, TaskRules.settleShortfall(
+            balance = 500_000L, creditLimit = 0L,
+            alreadySpentMilli = 500_000L, alreadyReservedMilli = 0L,
+            minutesShare = 30, amountShare = 500_000L, lastClaimant = true
+        ))
     }
 
     @Test
