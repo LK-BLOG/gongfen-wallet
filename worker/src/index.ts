@@ -270,7 +270,9 @@ async function handleTeamCatalog(req: Request, env: Env, user: UserRecord, teamI
 
 async function handleBackup(req: Request, env: Env, user: UserRecord | null, userId: string, rawBody: string): Promise<Response> {
   if (req.method === "GET") {
-    const res = await registryJson(env, `/backup/${encodeURIComponent(userId)}`);
+    const team = new URL(req.url).searchParams.get("team");
+    const suffix = team ? "?team=" + encodeURIComponent(team) : "";
+    const res = await registryJson(env, `/backup/${encodeURIComponent(userId)}${suffix}`);
     return new Response(await res.text(), { status: res.status, headers: JSON_HEADERS });
   }
   if (req.method === "PUT" && user && user.userId === userId) {
@@ -278,7 +280,9 @@ async function handleBackup(req: Request, env: Env, user: UserRecord | null, use
     if (typeof body.blob !== "string" || body.blob.length > 900000) {
       return json({ ok: false, error: "备份太大" }, 413);
     }
-    const res = await registryJson(env, `/backup/${encodeURIComponent(userId)}`, body, "PUT");
+    const team = req.headers.get("x-gf-team") || user.teamId;
+    if (!team || !roleInTeam(user, team)) return json({ ok:false, error:"社区不匹配" }, 403);
+    const res = await registryJson(env, `/backup/${encodeURIComponent(userId)}?team=${encodeURIComponent(team)}`, body, "PUT");
     return new Response(await res.text(), { status: res.status, headers: JSON_HEADERS });
   }
   return json({ ok: false, error: "未授权" }, 401);
@@ -544,12 +548,36 @@ export class Registry {
       if (backupMatch) {
         const userId = decodeURIComponent(backupMatch[1]);
         if (req.method === "GET") {
-          const blob = await this.state.storage.get(`backup:${userId}`);
+          const requested = url.searchParams.get("team");
+          const blob = await this.state.storage.transaction(async tx => {
+            const team = requested || await tx.get<string>("latest:" + userId);
+            if (!team) return tx.get("backup:" + userId);
+            const key = "snapshot:" + JSON.stringify([userId, team]);
+            const count = await tx.get<number>(key);
+            if (!count) return null;
+            const parts: string[] = [];
+            for (let i = 0; i < count; i++) {
+              const part = await tx.get<string>(key + ":" + i);
+              if (part === undefined) throw new Error("备份不完整");
+              parts.push(part);
+            }
+            return { blob: parts.join("") };
+          });
           return blob ? json(blob) : json({ ok: false, error: "没有备份" }, 404);
         }
         if (req.method === "PUT") {
-          const body = await req.json();
-          await this.state.storage.put(`backup:${userId}`, body);
+          const team = url.searchParams.get("team");
+          const { blob } = await req.json() as { blob: string };
+          if (!team || !blob) return json({ ok: false }, 400);
+          const key = "snapshot:" + JSON.stringify([userId, team]);
+          const count = Math.ceil(blob.length / 60000);
+          await this.state.storage.transaction(async tx => {
+            const old = await tx.get<number>(key) || 0;
+            for (let i = 0; i < count; i++) await tx.put(key + ":" + i, blob.slice(i*60000, (i+1)*60000));
+            for (let i = count; i < old; i++) await tx.delete(key + ":" + i);
+            await tx.put(key, count);
+            await tx.put("latest:" + userId, team);
+          });
           return json({ ok: true });
         }
       }

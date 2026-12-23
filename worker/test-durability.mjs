@@ -37,3 +37,21 @@ assert.equal((await call("list",null,"b")).messages.length,1);
 await call("ack",{ids:[],rejected:["5"]},"b");
 assert.equal((await call("list",null,"b")).messages.length,0);
 assert.ok(rows.has("quarantine:b:5"));
+
+const registry = new Registry(state);
+async function backup(team, blob) {
+  const url = "https://local/backup/user" + (team ? "?team=" + team : "");
+  const res = await registry.fetch(new Request(url, blob ? {method:"PUT",body:JSON.stringify({blob})} : {}));
+  return res.json();
+}
+rows.set("backup:user",{blob:"legacy"});
+assert.equal((await backup()).blob,"legacy");
+const big = "x".repeat(190001);
+await backup("A",big);
+await backup("B","second");
+assert.equal((await backup()).blob,"second");
+assert.equal((await backup("A")).blob,big);
+await backup("A","small");
+assert.equal((await backup("B")).blob,"second");
+assert.equal((await backup()).blob,"small");
+assert.equal((await backup("missing")).ok,false);

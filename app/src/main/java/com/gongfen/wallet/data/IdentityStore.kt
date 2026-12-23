@@ -256,5 +256,7 @@ data class BackupBundle(
     val sessions: List<WorkSessionEntity> = emptyList(),
     val tasks: List<TaskEntity> = emptyList(),
     val taskClaims: List<TaskClaimEntity> = emptyList(),
+    val pendingMail: List<OutboxEntity> = emptyList(),
+    val resetAt: Long = 0,
     val createdAt: Long = System.currentTimeMillis()
 )

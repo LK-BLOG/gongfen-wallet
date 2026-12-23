@@ -555,24 +555,39 @@ class WalletRepository(
 
     // ---------------- 备份 ----------------
 
-    suspend fun backup(identity: IdentityData): Result<Unit> = runCatching {
-        val bundle = BackupBundle(
-            identity = identity,
-            jobs = db.jobDao().all().map {
-                JobSnapshot(it.id, it.name, it.emoji, it.rateMilli, it.rateMinutes, it.enabled, it.sortOrder)
-            },
-            members = db.memberDao().all(),
-            ledgerOps = db.ledgerOpDao().allAsc(),
-            sessions = db.sessionDao().all(),
-            tasks = db.taskDao().all(),
-            taskClaims = db.taskClaimDao().all()
-        )
-        val blob = CryptoBox.encryptWithRecoveryCode(
-            identity.recoveryCode,
-            identity.userId,
-            JsonCodec.json.encodeToString(bundle)
-        )
-        relay.putBackup(identity, blob).getOrThrow()
+    private val backupLock = kotlinx.coroutines.sync.Mutex()
+    private var lastBackup: ByteArray? = null
+
+    suspend fun backup(identity: IdentityData, automatic: Boolean = false): Result<Unit> = runCatching {
+        backupLock.lock()
+        try {
+            val bundle = db.withTransaction { BackupBundle(
+                identity = identity,
+                jobs = db.jobDao().all().map {
+                    JobSnapshot(it.id, it.name, it.emoji, it.rateMilli, it.rateMinutes, it.enabled, it.sortOrder)
+                },
+                members = db.memberDao().all(),
+                ledgerOps = db.ledgerOpDao().allAsc(),
+                sessions = db.sessionDao().all(),
+                tasks = db.taskDao().all(),
+                taskClaims = db.taskClaimDao().all(),
+                pendingMail = db.outboxDao().forBackup(),
+                resetAt = teamPrefs.resetAt
+            ) }
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(
+                JsonCodec.json.encodeToString(bundle.copy(createdAt = 0L)).toByteArray()
+            )
+            if (automatic && digest.contentEquals(lastBackup)) return@runCatching Unit
+            val blob = CryptoBox.encryptWithRecoveryCode(
+                identity.recoveryCode,
+                identity.userId,
+                JsonCodec.json.encodeToString(bundle)
+            )
+            relay.putBackup(identity, blob).getOrThrow()
+            lastBackup = digest
+        } finally {
+            backupLock.unlock()
+        }
     }
 
     /**
@@ -609,7 +624,15 @@ class WalletRepository(
             db.sessionDao().upsertAllSessions(bundle.sessions)
             db.taskDao().upsertAll(bundle.tasks)
             db.taskClaimDao().upsertAll(bundle.taskClaims)
+            bundle.pendingMail.forEach { item ->
+                db.outboxDao().upsert(if (item.status == "FAILED" || item.status == "PENDING")
+                    item.copy(status = "PENDING", attempts = 0, nextAttemptAt = 0L) else item)
+            }
         }
+        teamPrefs.teamName = bundle.identity.teamName
+        teamPrefs.pointsCode = bundle.identity.pointsCode
+        teamPrefs.pointsName = bundle.identity.pointsName
+        teamPrefs.resetAt = bundle.resetAt
     }
 
     private suspend fun SessionDao.upsertAllSessions(sessions: List<WorkSessionEntity>) {

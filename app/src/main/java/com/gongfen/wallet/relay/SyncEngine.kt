@@ -75,7 +75,9 @@ class SyncEngine(context: android.content.Context) {
         if (relay.ack(identity, ackIds, rejected).isFailure) retry = true
         sent += flushOutbox(identity) { retry = true }
         runCatching { container.taskRepository.refresh(identity) }
-        runCatching { repo.backup(identity) }
+        val backup = repo.backup(identity, automatic = true)
+        if (!retry && backup.isFailure) return SyncResult(sent, received, applied, "消息已同步，备份失败：" +
+            backup.exceptionOrNull()?.message?.take(60))
         return SyncResult(sent, received, applied, if (retry) "部分消息待重试" else null)
     }
 

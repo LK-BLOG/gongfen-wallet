@@ -481,14 +481,40 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
                     ?: error("恢复码不对，或不是这个用户 ID 的恢复码")
                 val bundle = runCatching { JsonCodec.json.decodeFromString<BackupBundle>(plain) }
                     .getOrElse { error("备份格式不兼容（旧版备份解析失败）：${it.message?.take(60)}") }
-                repo.identityStore.save(bundle.identity)
-                repo.restoreFromBundle(bundle)
-                repo.selfMember(bundle.identity)
-                _identity.value = bundle.identity
-                reload()
-                _stack.value = listOf(Route(R.HOME))
-                onDone(true, "已恢复 ${bundle.identity.name} 的账号")
-                SyncScheduler.requestImmediate(getApplication())
+                val restored = bundle.identity.normalized()
+                require(restored.userId == userId.trim() && restored.teamId == bundle.identity.teamId)
+                val snapshots = mutableListOf(bundle)
+                for (m in restored.memberships.filter { it.teamId != restored.teamId }) {
+                    val extra = repo.relay.getBackup(restored.userId, m.teamId)
+                    if (extra.exceptionOrNull()?.message?.startsWith("HTTP 404:") == true) continue
+                    val decoded = CryptoBox.decryptWithRecoveryCode(code.trim(), restored.userId, extra.getOrThrow())
+                        ?: error("无法解密其他社区备份")
+                    val other = JsonCodec.json.decodeFromString<BackupBundle>(decoded)
+                    // Legacy servers return the same snapshot for any query.
+                    if (other.identity.teamId == restored.teamId) continue
+                    require(other.identity.userId == restored.userId && other.identity.teamId == m.teamId)
+                    snapshots.add(other)
+                }
+                val app = getApplication<WalletApp>()
+                val primary = restored.memberships.first().teamId
+                for (snapshot in snapshots) {
+                    val team = snapshot.identity.teamId
+                    val name = com.gongfen.wallet.communityDatabaseName(team, primary)
+                    val db = if (name == container.database.openHelper.databaseName) container.database
+                        else com.gongfen.wallet.data.WalletDatabase.create(app, name)
+                    try {
+                        val target = com.gongfen.wallet.data.WalletRepository(app, db,
+                            com.gongfen.wallet.data.TeamPrefs(app, team))
+                        target.restoreFromBundle(snapshot)
+                        target.selfMember(snapshot.identity)
+                    } finally {
+                        if (db !== container.database) db.close()
+                    }
+                }
+                repo.identityStore.save(restored)
+                check(app.openCommunity(restored.teamId))
+                onDone(true, "已恢复 ${snapshots.size} 个社区的备份")
+                _restart.value = true
             } catch (e: Exception) {
                 onDone(false, e.message ?: "恢复失败")
             } finally {

@@ -103,6 +103,9 @@ interface LedgerOpDao {
 
 @Dao
 interface OutboxDao {
+    @Query("SELECT * FROM outbox WHERE status != 'SENT' ORDER BY id")
+    suspend fun forBackup(): List<OutboxEntity>
+
     @Query("SELECT COUNT(*) FROM outbox WHERE status = 'FAILED'")
     fun failedCount(): Flow<Int>
 

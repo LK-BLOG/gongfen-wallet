@@ -140,8 +140,9 @@ class RelayClient {
     suspend fun putBackup(identity: IdentityData, blob: String): Result<Unit> =
         put(identity, "/v1/backup/${identity.userId}", JsonCodec.json.encodeToString(BlobBody(blob))).map { }
 
-    suspend fun getBackup(userId: String): Result<String> =
-        getRaw("/v1/backup/$userId").mapCatching {
+    suspend fun getBackup(userId: String, team: String? = null): Result<String> =
+        getRaw("/v1/backup/" + android.net.Uri.encode(userId) +
+            (team?.let { "?team=" + android.net.Uri.encode(it) } ?: "")).mapCatching {
             JsonCodec.json.decodeFromString<BlobBody>(it).blob
         }
 
