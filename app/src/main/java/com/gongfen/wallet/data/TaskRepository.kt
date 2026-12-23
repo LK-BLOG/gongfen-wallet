@@ -78,10 +78,18 @@ class TaskRepository(private val repo: WalletRepository) {
             }
         }
         db.withTransaction {
-            db.taskDao().clear()
-            db.taskClaimDao().clear()
-            db.taskDao().upsertAll(newTasks)
-            db.taskClaimDao().upsertAll(newClaims)
+            // A partial or undecodable snapshot is not evidence of deletion.
+            val local = db.taskDao().all().associateBy { it.id }
+            val accepted = newTasks.filter { (local[it.id]?.updatedAt ?: Long.MIN_VALUE) <= it.updatedAt }
+            val ids = accepted.mapTo(mutableSetOf()) { it.id }
+            val prior = db.taskClaimDao().all().associateBy { it.taskId to it.userId }
+            db.taskDao().upsertAll(accepted)
+            db.taskClaimDao().upsertAll(newClaims.filter { claim ->
+                val before = prior[claim.taskId to claim.userId]
+                claim.taskId in ids && !(before != null &&
+                    ((before.settledAt > 0 && claim.settledAt == 0L) ||
+                     (before.completedAt > 0 && claim.completedAt == 0L)))
+            })
         }
         newTasks.size
     }
@@ -113,7 +121,8 @@ class TaskRepository(private val repo: WalletRepository) {
         )
         return runCatching {
             repo.relay.createTask(identity, taskId, ciphertext, requiredPeople).getOrThrow()
-            refresh(identity).getOrThrow()
+            refresh(identity)
+            Unit
         }
     }
 
@@ -121,16 +130,19 @@ class TaskRepository(private val repo: WalletRepository) {
         if (identity.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包，不能领取任务"))
         val task = db.taskDao().byId(taskId) ?: return Result.failure(IllegalArgumentException("任务不存在"))
         if (task.publisherId == identity.userId) return Result.failure(IllegalArgumentException("不能领取自己发布的任务"))
+        if (db.taskClaimDao().byId(taskId, identity.userId) != null) return Result.success(Unit)
         if (task.status != TaskStatus.OPEN) return Result.failure(IllegalArgumentException("这个任务已经不收人了"))
         return runCatching {
             repo.relay.claimTask(identity, taskId).getOrThrow()
-            refresh(identity).getOrThrow()
+            refresh(identity)
+            Unit
         }
     }
 
     suspend fun complete(identity: IdentityData, taskId: String): Result<Unit> = runCatching {
         repo.relay.completeTask(identity, taskId).getOrThrow()
-        refresh(identity).getOrThrow()
+        refresh(identity)
+        Unit
     }
 
     suspend fun settle(

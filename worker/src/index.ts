@@ -684,7 +684,12 @@ export class TaskBoard {
     if (path === "/list" && req.method === "GET") {
       const all = await this.state.storage.list({ prefix: "task:" });
       const tasks = [...all.values()].sort((a: any, b: any) => Number(b.createdAt) - Number(a.createdAt));
-      return json({ tasks: tasks.slice(0, 500), serverAt: Date.now() });
+      // Limit history only. Never evict a job that can still be claimed or settled.
+      const visible = tasks.filter((value, index) => {
+        const task = value as { status: string };
+        return index < 500 || task.status === "OPEN" || task.status === "FULL";
+      });
+      return json({ tasks: visible, serverAt: Date.now() });
     }
 
     const body = req.method === "POST" ? ((await req.json()) as any) : {};
@@ -722,9 +727,9 @@ export class TaskBoard {
         const userId = String(body.userId ?? "");
         if (!userId) return json({ ok: false, error: "缺少用户" }, 400);
         if (userId === task.publisherId) return json({ ok: false, error: "不能领取自己发布的任务" }, 403);
-        if (task.status !== "OPEN") return json({ ok: false, error: "任务已满或已结束" }, 409);
         const existing = task.claims.find((c: any) => c.userId === userId);
         if (existing) return json({ ok: true, task });
+        if (task.status !== "OPEN") return json({ ok: false, error: "任务已满或已结束" }, 409);
         if (task.claims.length >= task.requiredPeople) {
           return json({ ok: false, error: "任务已领满" }, 409);
         }
@@ -763,7 +768,7 @@ export class TaskBoard {
         claim.settlementMilli = Number(body.settlementMilli ?? 0);
         claim.settlementMinutes = Number(body.settlementMinutes ?? 0);
         task.updatedAt = Date.now();
-        if (task.claims.every((c: any) => c.settledAt > 0)) task.status = "COMPLETED";
+        if (task.claims.length === task.requiredPeople && task.claims.every((c: any) => c.settledAt > 0)) task.status = "COMPLETED";
         await this.putTask(task);
         return json({ ok: true, task });
       }

@@ -37,7 +37,17 @@ object SyncScheduler {
 
 class SyncWorker(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val result = runCatching { SyncEngine(applicationContext).sync() }
-        return if (result.isSuccess) Result.success() else Result.retry()
+        val result = try {
+            SyncEngine(applicationContext).sync()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return Result.retry()
+        }
+        val error = result.error ?: return Result.success()
+        return when {
+            error.startsWith("HTTP 401:") || error.startsWith("HTTP 403:") -> Result.failure()
+            else -> Result.retry()
+        }
     }
 }

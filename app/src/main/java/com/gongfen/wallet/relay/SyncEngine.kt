@@ -32,7 +32,8 @@ class SyncEngine(context: android.content.Context) {
         // 工作目录允许所有成员发布，所以所有角色都下载最新目录。
         runCatching { repo.downloadCatalog(identity) }
         container.taskRepository.resumeSettlements(identity)
-        sent += flushOutbox(identity)
+        var retry = false
+        sent += flushOutbox(identity) { retry = true }
 
         val mails = runCatching { relay.fetchMail(identity).getOrThrow() }.getOrElse {
             return SyncResult(sent, 0, 0, it.message ?: "拉取失败")
@@ -40,7 +41,6 @@ class SyncEngine(context: android.content.Context) {
         received = mails.count { it.envelope.header.teamId == identity.teamId }
         val ackIds = mutableListOf<String>()
         val rejected = mutableListOf<String>()
-        var retry = false
         for (mail in mails) {
             val envelope = mail.envelope
             if (envelope.header.teamId != identity.teamId) continue
@@ -73,18 +73,19 @@ class SyncEngine(context: android.content.Context) {
             }
         }
         if (relay.ack(identity, ackIds, rejected).isFailure) retry = true
-        sent += flushOutbox(identity)
+        sent += flushOutbox(identity) { retry = true }
         runCatching { container.taskRepository.refresh(identity) }
         runCatching { repo.backup(identity) }
         return SyncResult(sent, received, applied, if (retry) "部分消息待重试" else null)
     }
 
-    private suspend fun flushOutbox(identity: IdentityData): Int {
+    private suspend fun flushOutbox(identity: IdentityData, onFailure: () -> Unit): Int {
         var sent = 0
         for (item in repo.outboxDue()) {
             val envelope = runCatching { JsonCodec.json.decodeFromString<Envelope>(item.envelopeJson) }.getOrNull()
             if (envelope == null) {
                 repo.retryOutbox(item)
+                onFailure()
                 continue
             }
             if (relay.sendMail(identity, item.toUserId, envelope).isSuccess) {
@@ -92,6 +93,7 @@ class SyncEngine(context: android.content.Context) {
                 sent++
             } else {
                 repo.retryOutbox(item)
+                onFailure()
             }
         }
         return sent
