@@ -2,7 +2,6 @@ package com.gongfen.wallet.ui
 
 import com.gongfen.wallet.ui.theme.AppColors
 
-import androidx.compose.ui.res.painterResource
 import androidx.compose.runtime.saveable.rememberSaveable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -540,7 +539,6 @@ private fun WalletHomeHeader(
                         if (held > 0) Text("结算预留 ${Amounts.format(held)}", color = AppColors.gold,
                             style = MaterialTheme.typography.bodySmall)
                     }
-                    MollyPet(waiting = held > 0, active = syncing)
                 }
                 if (syncing) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp), color = AppColors.greenDeep)
                 HorizontalDivider(Modifier.padding(vertical = 10.dp), color = AppColors.border)
@@ -930,7 +928,6 @@ fun LedgerScreen(vm: WalletViewModel) {
         }
         if (visible.isEmpty()) item {
             Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                MollyPet(waiting = true)
                 Text(if (mine) "暂无个人收支" else "暂无社区流水", color = AppColors.muted)
                 TextButton(onClick = vm::syncNow) { Text("同步账本", color = AppColors.greenDeep) }
             }
@@ -1592,16 +1589,6 @@ fun RestoreScreen(vm: WalletViewModel) {
             Text("云端只有密文，恢复码是唯一钥匙。", color = AppColors.muted, style = MaterialTheme.typography.bodySmall)
         }
     }
-}
-
-@Composable
-private fun MollyPet(waiting: Boolean = false, active: Boolean = false) {
-    val frame = when {
-        active -> com.gongfen.wallet.R.drawable.molly_3
-        waiting -> com.gongfen.wallet.R.drawable.molly_6
-        else -> com.gongfen.wallet.R.drawable.molly_0
-    }
-    Image(painterResource(frame), contentDescription = null, modifier = Modifier.size(72.dp))
 }
 
 @Composable
