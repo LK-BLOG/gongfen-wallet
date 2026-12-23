@@ -1,5 +1,6 @@
 package com.gongfen.wallet.relay
 
+import androidx.room.withTransaction
 import com.gongfen.wallet.WalletApp
 import com.gongfen.wallet.crypto.CryptoBox
 import com.gongfen.wallet.crypto.EnvelopeKinds
@@ -30,6 +31,7 @@ class SyncEngine(context: android.content.Context) {
 
         // 工作目录允许所有成员发布，所以所有角色都下载最新目录。
         runCatching { repo.downloadCatalog(identity) }
+        container.taskRepository.resumeSettlements(identity)
         sent += flushOutbox(identity)
 
         val mails = runCatching { relay.fetchMail(identity).getOrThrow() }.getOrElse {
@@ -37,20 +39,44 @@ class SyncEngine(context: android.content.Context) {
         }
         received = mails.count { it.envelope.header.teamId == identity.teamId }
         val ackIds = mutableListOf<String>()
+        val rejected = mutableListOf<String>()
+        var retry = false
         for (mail in mails) {
             val envelope = mail.envelope
             if (envelope.header.teamId != identity.teamId) continue
-            ackIds += mail.messageId
-            val payload = CryptoBox.open(identity, envelope) ?: continue
-            if (!repo.markInbox(envelope.header.id, envelope.header.kind)) continue
-            val ok = runCatching { applyEnvelope(identity, envelope, payload) }.getOrDefault(false)
-            if (ok) applied++
+            val header = envelope.header
+            try {
+                val changed = repo.db.withTransaction {
+                    // 旧版 LEDGER 标记可能早于入账，升级后重投时需再核对一次。
+                    val key = if (header.kind == EnvelopeKinds.LEDGER) "ledger-v2:" + header.id else header.id
+                    if (repo.db.inboxDao().contains(key) > 0) return@withTransaction false
+                    val payload = CryptoBox.open(identity, envelope) ?: throw InvalidMail()
+                    if (!applyEnvelope(identity, envelope, payload)) throw InvalidMail()
+                    repo.markInbox(key, header.kind)
+                    true
+                }
+                ackIds += mail.messageId
+                if (changed) {
+                    applied++
+                    if (identity.isAdmin && header.kind in listOf(EnvelopeKinds.JOB, EnvelopeKinds.JOIN, EnvelopeKinds.PROFILE)) {
+                        repo.uploadCatalog(identity)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: InvalidMail) {
+                rejected += mail.messageId
+            } catch (e: kotlinx.serialization.SerializationException) {
+                rejected += mail.messageId
+            } catch (e: Exception) {
+                retry = true
+            }
         }
-        runCatching { relay.ack(identity, ackIds) }
+        if (relay.ack(identity, ackIds, rejected).isFailure) retry = true
         sent += flushOutbox(identity)
         runCatching { container.taskRepository.refresh(identity) }
         runCatching { repo.backup(identity) }
-        return SyncResult(sent, received, applied)
+        return SyncResult(sent, received, applied, if (retry) "部分消息待重试" else null)
     }
 
     private suspend fun flushOutbox(identity: IdentityData): Int {
@@ -58,7 +84,7 @@ class SyncEngine(context: android.content.Context) {
         for (item in repo.outboxDue()) {
             val envelope = runCatching { JsonCodec.json.decodeFromString<Envelope>(item.envelopeJson) }.getOrNull()
             if (envelope == null) {
-                repo.markOutboxSent(item.id)
+                repo.retryOutbox(item)
                 continue
             }
             if (relay.sendMail(identity, item.toUserId, envelope).isSuccess) {
@@ -71,11 +97,13 @@ class SyncEngine(context: android.content.Context) {
         return sent
     }
 
+    private class InvalidMail : Exception()
+
     private suspend fun applyEnvelope(identity: IdentityData, envelope: Envelope, payload: EnvelopePayload): Boolean {
         val senderProfile = payload.profile ?: return false
         when (envelope.header.kind) {
             EnvelopeKinds.LEDGER -> {
-                repo.applyIncomingOp(payload.opJson)
+                if (!repo.applyIncomingOp(payload.opJson)) return false
                 sendReceipt(identity, envelope, senderProfile.encPub)
                 return true
             }
@@ -91,7 +119,6 @@ class SyncEngine(context: android.content.Context) {
             }
             EnvelopeKinds.PROFILE -> {
                 repo.updateMemberFromProfile(senderProfile)
-                if (identity.isAdmin) repo.uploadCatalog(identity)
                 sendReceipt(identity, envelope, senderProfile.encPub)
                 return true
             }
@@ -100,9 +127,8 @@ class SyncEngine(context: android.content.Context) {
                     repo.deleteJob(payload.deletedJobId)
                 } else {
                     val job = runCatching { JsonCodec.json.decodeFromString<com.gongfen.wallet.data.JobEntity>(payload.jobJson) }.getOrNull()
-                    if (job != null) repo.saveJob(job)
+                    repo.saveJob(job ?: return false)
                 }
-                if (identity.isAdmin) repo.uploadCatalog(identity)
                 sendReceipt(identity, envelope, senderProfile.encPub)
                 return true
             }
@@ -120,7 +146,6 @@ class SyncEngine(context: android.content.Context) {
                         joinMonth = payload.joinMonth
                     )
                 )
-                repo.uploadCatalog(identity)
                 val snapshot = repo.snapshotJson()
                 val snapPayload = EnvelopePayload(
                     snapshotJson = snapshot,
@@ -134,7 +159,7 @@ class SyncEngine(context: android.content.Context) {
                 return true
             }
             EnvelopeKinds.RECEIPT -> {
-                // 账本零和，收据只用于去重后的送达确认。
+                repo.updateDelivery(payload.originalId, envelope.header.from)
                 return true
             }
         }

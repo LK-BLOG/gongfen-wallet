@@ -160,14 +160,8 @@ object TaskRules {
         return Triple(minutes, amount, last)
     }
 
-    /**
-     * 发布者可用额度（余额 + 信用）能否覆盖一次结算。
-     * - [alreadyReservedMilli]：该任务其它“已完成未结算”领取者按当前金额的上限总额
-     * - [alreadySpentMilli]：该任务其它已结算领取者实际花掉的钱
-     * - [lastClaimant]：本次是不是最后一个待结算的人
-     *
-     * 不是最后一个：按份额校验；是最后一个：必须能把剩余预算结清。
-     */
+    /** balance 已包含历史付款，只扣未入账预留和本次实际金额。 */
+    @Suppress("UNUSED_PARAMETER")
     fun settleShortfall(
         balance: Long,
         creditLimit: Long,
@@ -177,12 +171,7 @@ object TaskRules {
         amountShare: Long,
         lastClaimant: Boolean
     ): Long {
-        val available = balance + creditLimit - alreadySpentMilli
-        return if (lastClaimant) {
-            (alreadyReservedMilli - available).coerceAtLeast(0)
-        } else {
-            (amountShare - available).coerceAtLeast(0)
-        }
+        return LedgerMath.shortfall(balance - alreadyReservedMilli, -amountShare, creditLimit)
     }
 
     fun validDuration(minutes: Int): Boolean = minutes in MIN_DURATION..MAX_DURATION

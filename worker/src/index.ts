@@ -225,7 +225,11 @@ async function handleMail(req: Request, env: Env, user: UserRecord, rawBody: str
   }
 
   if (req.method === "GET") {
-    const res = await mailbox(env, user.userId).fetch("https://mailbox/list");
+    const teamId = req.headers.get("x-gf-team") || user.teamId;
+    if (!teamId || !roleInTeam(user, teamId)) return json({ ok: false, error: "不属于该社区" }, 403);
+    const res = await mailbox(env, user.userId).fetch("https://mailbox/list", {
+      headers: { "x-gf-team": teamId },
+    });
     return new Response(await res.text(), { status: res.status, headers: JSON_HEADERS });
   }
 
@@ -234,11 +238,14 @@ async function handleMail(req: Request, env: Env, user: UserRecord, rawBody: str
 
 async function handleAck(req: Request, env: Env, user: UserRecord, rawBody: string): Promise<Response> {
   const body = JSON.parse(rawBody || "{}");
+  const rejected = Array.isArray(body.rejected) ? body.rejected.map(String).slice(0, 100) : [];
   const ids = Array.isArray(body.ids) ? body.ids.map(String).slice(0, 100) : [];
+  const teamId = req.headers.get("x-gf-team") || user.teamId;
+  if (!teamId || !roleInTeam(user, teamId)) return json({ ok: false, error: "不属于该社区" }, 403);
   const res = await mailbox(env, user.userId).fetch("https://mailbox/ack", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ ids }),
+    body: JSON.stringify({ ids, teamId, rejected }),
   });
   return new Response(await res.text(), { status: res.status, headers: JSON_HEADERS });
 }
@@ -583,12 +590,12 @@ export class Mailbox {
       if (!id) return json({ ok: false }, 400);
       const key = `m:${String(body.at ?? Date.now()).padStart(15, "0")}:${id}`;
       await this.state.storage.put(key, body);
-      // 上限 200 条，超了删最老。
+      // 每个社区独立保留最近 200 条。
       const all = await this.state.storage.list({ prefix: "m:" });
-      if (all.size > 200) {
-        const keys = [...all.keys()].sort().slice(0, all.size - 200);
-        await this.state.storage.delete(keys);
-      }
+      const keys = [...all.entries()]
+        .filter(([, v]) => (v as any).envelope?.header?.teamId === body.envelope.header.teamId)
+        .map(([k]) => k).sort();
+      if (keys.length > 200) await this.state.storage.delete(keys.slice(0, keys.length - 200));
       this.broadcast();
       return json({ ok: true });
     }
@@ -601,7 +608,7 @@ export class Mailbox {
         const item = value as any;
         if (now - Number(item.at ?? 0) > 7 * 86400_000) {
           stale.push(key);
-        } else {
+        } else if (!item.quarantined && item.envelope?.header?.teamId === req.headers.get("x-gf-team")) {
           messages.push(item);
         }
       }
@@ -613,7 +620,14 @@ export class Mailbox {
       const body = (await req.json()) as any;
       const ids: string[] = Array.isArray(body.ids) ? body.ids : [];
       const all = await this.state.storage.list({ prefix: "m:" });
-      const keys = [...all.entries()].filter(([, v]) => ids.includes((v as any).messageId)).map(([k]) => k);
+      const keys = [...all.entries()].filter(([, v]) => (v as any).envelope?.header?.teamId === body.teamId && ids.includes((v as any).messageId)).map(([k]) => k);
+      const rejected: string[] = Array.isArray(body.rejected) ? body.rejected : [];
+      for (const [key, value] of all.entries()) {
+        const item = value as any;
+        if (item.envelope?.header?.teamId === body.teamId && rejected.includes(item.messageId)) {
+          await this.state.storage.put(key, { ...item, quarantined: true });
+        }
+      }
       if (keys.length) await this.state.storage.delete(keys);
       return json({ ok: true });
     }
@@ -739,7 +753,9 @@ export class TaskBoard {
         if (!claim) return json({ ok: false, error: "领取者不存在" }, 404);
         if (!claim.completedAt) return json({ ok: false, error: "对方还没完成" }, 409);
         if (claim.settledAt) {
-          if (claim.settlementId === String(body.settlementId ?? "")) return json({ ok: true, task });
+          if (claim.settlementId === String(body.settlementId ?? "") &&
+              claim.settlementMilli === Number(body.settlementMilli) &&
+              claim.settlementMinutes === Number(body.settlementMinutes)) return json({ ok: true, task });
           return json({ ok: false, error: "已经结算过" }, 409);
         }
         claim.settledAt = Date.now();

@@ -463,7 +463,7 @@ data class MailList(val messages: List<RelayMail> = emptyList())
 data class MailPost(val to: String, val envelope: Envelope)
 
 @Serializable
-data class AckBody(val ids: List<String>)
+data class AckBody(val ids: List<String>, val rejected: List<String> = emptyList())
 
 @Serializable
 data class InviteBody(val invite: String)

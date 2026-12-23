@@ -111,15 +111,20 @@ class WalletRepository(
         return Membership.tier(member)
     }
 
+    private suspend fun reservedFor(userId: String): Long = db.outboxDao().intents().sumOf {
+            val intent = JsonCodec.json.decodeFromString<SettlementIntent>(it.envelopeJson)
+            if (intent.op.createdBy == userId) intent.op.totalMilli else 0L
+        }
+
     suspend fun shortfall(userId: String, delta: Long): Long {
-        val balance = balanceOf(userId)
+        val balance = balanceOf(userId) - reservedFor(userId)
         val member = db.memberDao().byId(userId) ?: return Long.MAX_VALUE
         return LedgerMath.shortfall(balance, delta, Membership.creditLimitMilli(member))
     }
 
     /** 余额 + 信用额度，扣掉还没发生的应收应付不算，就是这个人现在还能支配的上限。 */
     suspend fun availableCredit(userId: String): Long {
-        val balance = balanceOf(userId)
+        val balance = balanceOf(userId) - reservedFor(userId)
         val member = db.memberDao().byId(userId) ?: return balance
         return balance + Membership.creditLimitMilli(member)
     }
@@ -135,7 +140,8 @@ class WalletRepository(
         val total = snapshot.pointsMilli
         if (total <= 0) return Result.failure(IllegalArgumentException("本次时长为 0"))
         val validPayers = payers.filter { it.userId != identity.userId && !it.isAdmin && it.encPub.isNotBlank() }
-        if (validPayers.isEmpty()) return Result.failure(IllegalArgumentException("至少选一个老板"))
+        if (validPayers.isEmpty() || validPayers.distinctBy { it.userId }.size != payers.size)
+            return Result.failure(IllegalArgumentException("付款成员缺失、重复或无法收信，工时已保留"))
         val shares = LedgerMath.split(total, validPayers.size)
         val participants = buildList {
             add(LedgerParticipant(identity.userId, identity.name, total))
@@ -167,12 +173,18 @@ class WalletRepository(
             createdBy = identity.userId,
             status = "SEALED"
         )
-        db.withTransaction {
-            db.sessionDao().upsert(session)
-            db.ledgerOpDao().insert(op)
+        return runCatching {
+            db.withTransaction {
+                validPayers.forEachIndexed { index, payer ->
+                    val missing = shortfall(payer.userId, -shares[index])
+                    if (missing > 0) throw CreditException(missing, payer.name)
+                }
+                db.sessionDao().upsert(session)
+                db.ledgerOpDao().insert(op)
+                broadcastOp(identity, op)
+                op
+            }
         }
-        broadcastOp(identity, op)
-        return Result.success(op)
     }
 
     suspend fun createTransfer(
@@ -185,8 +197,6 @@ class WalletRepository(
         if (to.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包，不能收转账"))
         if (amountMilli <= 0) return Result.failure(IllegalArgumentException("金额不对"))
         if (to.userId == identity.userId) return Result.failure(IllegalArgumentException("不能转给自己"))
-        val missing = shortfall(identity.userId, -amountMilli)
-        if (missing > 0) return Result.failure(CreditException(missing, identity.name))
         val participants = listOf(
             LedgerParticipant(identity.userId, identity.name, -amountMilli),
             LedgerParticipant(to.userId, to.name, amountMilli)
@@ -201,9 +211,17 @@ class WalletRepository(
             createdBy = identity.userId,
             status = "SEALED"
         )
-        db.ledgerOpDao().insert(op)
-        broadcastOp(identity, op)
-        return Result.success(op)
+        return runCatching {
+            db.withTransaction {
+                val missing = shortfall(identity.userId, -amountMilli)
+                if (missing > 0) throw CreditException(missing, identity.name)
+                val mail = broadcastOp(identity, op, to.userId)
+                check(mail.isNotBlank()) { "收款人缺少投递地址" }
+                val local = op.copy(envelopeId = mail, status = "QUEUED", title = "待同步 · " + op.title)
+                db.ledgerOpDao().insert(local)
+                local
+            }
+        }
     }
 
     suspend fun createTaskSettlement(
@@ -211,8 +229,7 @@ class WalletRepository(
         task: TaskEntity,
         claim: TaskClaimEntity,
         actualMinutes: Int,
-        amountMilli: Long,
-        siblings: List<TaskClaimEntity>
+        amountMilli: Long
     ): Result<LedgerOpEntity> {
         if (identity.isAdmin) return Result.failure(IllegalArgumentException("管理员没有钱包"))
         if (task.publisherId != identity.userId) return Result.failure(IllegalArgumentException("只有发布者能结算"))
@@ -225,35 +242,6 @@ class WalletRepository(
             return Result.failure(IllegalArgumentException("结算金额要在 0~${Amounts.format(task.rewardMilli)} 之间"))
         }
         val opId = "TASK-${task.id}-${claim.userId}"
-        db.ledgerOpDao().byId(opId)?.let { return Result.success(it) }
-
-        // ---- 零和信用账：把“已完成未结算”的其它领取者一起算进发布者的可用额度 ----
-        val others = siblings.filter { it.userId != claim.userId && it.taskId == task.id && it.completedAt > 0 }
-        val reserved = others.sumOf {
-            TaskRules.defaultSettlement(task.rewardMilli, task.durationMinutes, it.settlementMinutes.takeIf { m -> m > 0 } ?: task.durationMinutes)
-        }
-        val spent = others.filter { it.settledAt > 0 }.sumOf { it.settlementMilli }
-        val allMinutes = actualMinutes + others.sumOf { it.settlementMinutes.coerceAtLeast(0) }
-        val allAmounts = amountMilli + others.filter { it.settledAt <= 0 }.sumOf { it.settlementMilli.coerceAtLeast(0) }
-        val (minutesShare, amountShare, lastClaimant) = TaskRules.shareOf(
-            actualMinutes = actualMinutes,
-            amountMilli = amountMilli,
-            allMinutes = allMinutes,
-            allAmountsMilli = allAmounts
-        )
-        val available = availableCredit(identity.userId)
-        val missing = TaskRules.settleShortfall(
-            balance = balanceOf(identity.userId),
-            creditLimit = Membership.creditLimitMilli(db.memberDao().byId(identity.userId) ?: return Result.failure(IllegalArgumentException("成员不存在"))),
-            alreadySpentMilli = spent,
-            alreadyReservedMilli = reserved,
-            minutesShare = minutesShare,
-            amountShare = amountShare,
-            lastClaimant = lastClaimant
-        )
-        if (missing > 0) return Result.failure(CreditException(missing, identity.name))
-        if (available < 0) return Result.failure(CreditException(-available, identity.name))
-
         val participants = listOf(
             LedgerParticipant(identity.userId, identity.name, -amountMilli),
             LedgerParticipant(claim.userId, claim.name, amountMilli)
@@ -270,12 +258,28 @@ class WalletRepository(
             createdBy = identity.userId,
             status = "SEALED"
         )
-        db.ledgerOpDao().insert(op)
-        broadcastOp(identity, op)
-        return Result.success(op)
+        return runCatching {
+            db.withTransaction {
+                check(db.ledgerOpDao().byId(opId) == null) { "已经结算" }
+                val previous = db.outboxDao().intents().find { it.id == opId }
+                if (previous != null) {
+                    val intent = JsonCodec.json.decodeFromString<SettlementIntent>(previous.envelopeJson)
+                    check(intent.minutes == actualMinutes && intent.op.totalMilli == amountMilli &&
+                        intent.team == identity.teamId && intent.op.createdBy == identity.userId) { "上次结算待对账，请勿变更金额或时长" }
+                    return@withTransaction intent.op
+                }
+                val missing = shortfall(identity.userId, -amountMilli)
+                if (missing > 0) throw CreditException(missing, identity.name)
+                val intent = SettlementIntent(identity.teamId, claim, actualMinutes, op)
+                db.outboxDao().upsert(OutboxEntity(id = opId, toUserId = claim.userId,
+                    kind = "TASK_INTENT", status = "PREPARED", envelopeJson = JsonCodec.json.encodeToString(intent)))
+                op
+            }
+        }
     }
 
-    private suspend fun broadcastOp(identity: IdentityData, op: LedgerOpEntity) {
+    internal suspend fun broadcastOp(identity: IdentityData, op: LedgerOpEntity, recipient: String = ""): String {
+        var mail = ""
         val opJson = JsonCodec.json.encodeToString(op)
         val targets = db.memberDao().all().filter { it.userId != identity.userId && it.encPub.isNotBlank() }
         for (target in targets) {
@@ -287,26 +291,34 @@ class WalletRepository(
             )
             val envelope = buildEnvelope(identity, target.userId, target.encPub, EnvelopeKinds.LEDGER, payload)
             enqueue(envelope, target.userId, EnvelopeKinds.LEDGER)
+            if (target.userId == recipient) mail = envelope.header.id
         }
+        return mail
     }
 
-    suspend fun applyIncomingOp(opJson: String): Boolean = runCatching {
+    suspend fun applyIncomingOp(opJson: String): Boolean {
         val op = JsonCodec.json.decodeFromString<LedgerOpEntity>(opJson)
         if (!LedgerMath.valid(op)) return false
         if (op.occurredAt <= teamPrefs.resetAt) return false
         db.ledgerOpDao().insert(op)
-        true
-    }.getOrDefault(false)
+        val stored = db.ledgerOpDao().byId(op.id) ?: error("入账失败")
+        return stored.participantsJson == op.participantsJson && stored.totalMilli == op.totalMilli &&
+            stored.createdBy == op.createdBy && stored.kind == op.kind
+    }
 
-    suspend fun applySnapshot(snapshotJson: String): Int = runCatching {
+    suspend fun applySnapshot(snapshotJson: String): Int {
         val ops = JsonCodec.json.decodeFromString<List<LedgerOpEntity>>(snapshotJson)
         val validOps = ops.filter { LedgerMath.valid(it) && it.occurredAt > teamPrefs.resetAt }
         db.ledgerOpDao().insertAll(validOps)
-        validOps.size
-    }.getOrDefault(0)
+        return validOps.size
+    }
 
     suspend fun snapshotJson(): String =
-        JsonCodec.json.encodeToString(db.ledgerOpDao().allAsc())
+        JsonCodec.json.encodeToString(db.ledgerOpDao().allAsc().map { op ->
+            if (op.kind == "PAY" && op.envelopeId.isNotBlank())
+                op.copy(status = "SEALED", envelopeId = "", title = op.title.substringAfter(" · "))
+            else op
+        })
 
     suspend fun clearAllBalances(identity: IdentityData): Result<Unit> = runCatching {
         if (!identity.isAdmin) error("只有管理员能清空")
@@ -683,7 +695,20 @@ class WalletRepository(
 
     suspend fun outboxDue(): List<OutboxEntity> = db.outboxDao().due(System.currentTimeMillis())
 
-    suspend fun markOutboxSent(id: String) = db.outboxDao().markSent(id)
+    suspend fun markOutboxSent(id: String) = db.withTransaction {
+        db.outboxDao().markSent(id)
+        updateDelivery(id, null)
+    }
+
+    suspend fun updateDelivery(id: String, sender: String?) {
+        if (id.isBlank()) return
+        val payment = db.ledgerOpDao().payment(id) ?: return
+        val peer = payment.participants().singleOrNull { it.deltaMilli > 0 } ?: return
+        if (sender != null && sender != peer.userId) return
+        val state = if (sender == null) "DELIVERED" else "CONFIRMED"
+        val label = if (sender == null) "已投递中转" else "对方已确认"
+        db.ledgerOpDao().delivery(id, state, "$label · 转给 ${peer.name}")
+    }
 
     suspend fun retryOutbox(item: OutboxEntity) {
         val attempts = item.attempts + 1

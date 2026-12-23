@@ -550,6 +550,9 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
         SoundFx.play(getApplication(), Sfx.RESUME)
     }
 
+    private val settlingWork = java.util.concurrent.atomic.AtomicBoolean()
+    private val paying = java.util.concurrent.atomic.AtomicBoolean()
+
     fun stopTimer() {
         val identity = _identity.value ?: return
         val snap = timerStore.snapshot()
@@ -561,10 +564,11 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val payers = snap.payerIds.mapNotNull { id -> members.value.firstOrNull { it.userId == id } }
-        if (payers.isEmpty()) {
+        if (payers.isEmpty() || payers.size != snap.payerIds.size) {
             snack("老板不在团队里，工资发不出")
             return
         }
+        if (!settlingWork.compareAndSet(false, true)) return
         viewModelScope.launch {
             val result = repo.createWorkPayment(identity, snap, payers)
             val error = result.exceptionOrNull()
@@ -580,7 +584,7 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
             _stack.value = listOf(Route(R.HOME))
             snack("工资已按份数分给 ${payers.size} 个老板")
             SyncScheduler.requestImmediate(getApplication())
-        }
+        }.invokeOnCompletion { settlingWork.set(false) }
     }
 
     // ---------------- 转账 ----------------
@@ -600,6 +604,7 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
             snack("金额不对")
             return
         }
+        if (!paying.compareAndSet(false, true)) return
         viewModelScope.launch {
             val result = repo.createTransfer(identity, member, amountMilli, note.trim())
             val error = result.exceptionOrNull()
@@ -613,11 +618,10 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
                 SoundFx.play(getApplication(), Sfx.ERROR)
                 return@launch
             }
-            SoundFx.play(getApplication(), Sfx.SUCCESS)
-            _success.value = SuccessInfo("转给 ${member.name}", amountMilli, member.name, note)
-            push(Route(R.SUCCESS))
+            _stack.value = listOf(Route(R.HOME))
+            snack("已在本机记账，待同步 · 转给 ${member.name}")
             SyncScheduler.requestImmediate(getApplication())
-        }
+        }.invokeOnCompletion { paying.set(false) }
     }
 
     // ---------------- 管理 ----------------
@@ -707,7 +711,7 @@ class WalletViewModel(app: Application) : AndroidViewModel(app) {
                 error is CreditException -> {
                     CreditAlert.playDenied(getApplication())
                     _creditError.value = "你的信用额度不够结这一单：还差 ${Amounts.format(error.shortfallMilli)} ${_currencyName.value}。" +
-                        "先把其它已完成的人按份额结掉，或者等余额回来。任务没有变动。"
+                        "请补足额度后重试。任务没有变动。"
                 }
                 error != null -> {
                     SoundFx.play(getApplication(), Sfx.ERROR)

@@ -69,6 +69,12 @@ interface MemberDao {
 
 @Dao
 interface LedgerOpDao {
+    @Query("UPDATE ledger_ops SET status = :state, title = :title WHERE kind = 'PAY' AND envelopeId = :mail AND status IN ('QUEUED','DELIVERED')")
+    suspend fun delivery(mail: String, state: String, title: String)
+
+    @Query("SELECT * FROM ledger_ops WHERE kind = 'PAY' AND envelopeId = :mail LIMIT 1")
+    suspend fun payment(mail: String): LedgerOpEntity?
+
     @Query("SELECT * FROM ledger_ops ORDER BY occurredAt DESC")
     fun observe(): Flow<List<LedgerOpEntity>>
 
@@ -94,6 +100,15 @@ interface LedgerOpDao {
 
 @Dao
 interface OutboxDao {
+    @Query("SELECT * FROM outbox WHERE kind = 'TASK_INTENT' AND status IN ('PREPARED','RECONCILE')")
+    suspend fun intents(): List<OutboxEntity>
+
+    @Query("DELETE FROM outbox WHERE id = :id AND kind = 'TASK_INTENT'")
+    suspend fun finishIntent(id: String)
+
+    @Query("UPDATE outbox SET status = 'RECONCILE' WHERE id = :id AND kind = 'TASK_INTENT'")
+    suspend fun reconcile(id: String)
+
     @Query("SELECT * FROM outbox WHERE status = 'PENDING' AND nextAttemptAt <= :now ORDER BY createdAt ASC LIMIT 100")
     suspend fun due(now: Long): List<OutboxEntity>
 

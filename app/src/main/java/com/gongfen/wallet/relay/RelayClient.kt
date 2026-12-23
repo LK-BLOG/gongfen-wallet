@@ -75,9 +75,9 @@ class RelayClient {
             JsonCodec.json.decodeFromString<MailList>(it).messages
         }
 
-    suspend fun ack(identity: IdentityData, ids: List<String>): Result<Unit> {
-        if (ids.isEmpty()) return Result.success(Unit)
-        return post(identity, "/v1/ack", JsonCodec.json.encodeToString(AckBody(ids))).map { }
+    suspend fun ack(identity: IdentityData, ids: List<String>, rejected: List<String> = emptyList()): Result<Unit> {
+        if (ids.isEmpty() && rejected.isEmpty()) return Result.success(Unit)
+        return post(identity, "/v1/ack", JsonCodec.json.encodeToString(AckBody(ids, rejected))).map { }
     }
 
     suspend fun putCatalog(identity: IdentityData, ciphertext: String, version: Long): Result<Unit> =

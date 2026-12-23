@@ -5,6 +5,33 @@ import com.gongfen.wallet.crypto.CryptoBox
 import kotlinx.serialization.encodeToString
 import java.util.UUID
 
+@kotlinx.serialization.Serializable
+internal data class SettlementIntent(
+    val team: String, val claim: TaskClaimEntity, val minutes: Int, val op: LedgerOpEntity
+)
+
+internal suspend fun finishSettlement(
+    submit: suspend () -> Unit,
+    refresh: suspend () -> Unit
+): Result<Unit> {
+    try {
+        submit()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        return Result.failure(IllegalStateException("结算待对账，已预留额度，将自动重试：" + e.message, e))
+    }
+    // 远端确认和本地事务均已完成。目录拉取失败交给下一轮同步。
+    try {
+        refresh()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        // No compensation after commit.
+    }
+    return Result.success(Unit)
+}
+
 class TaskRepository(private val repo: WalletRepository) {
     private val db = repo.db
 
@@ -120,24 +147,43 @@ class TaskRepository(private val repo: WalletRepository) {
         if (claim.settledAt > 0) {
             return Result.failure(IllegalArgumentException("这一单已经结算过了"))
         }
-        val siblings = db.taskClaimDao().forTask(taskId)
-        val op = repo.createTaskSettlement(identity, task, claim, actualMinutes, amountMilli, siblings)
+        val op = repo.createTaskSettlement(identity, task, claim, actualMinutes, amountMilli)
             .getOrElse { return Result.failure(it) }
-        val settlementId = op.id
-        return runCatching {
-            repo.relay.settleTask(identity, taskId, claimantId, settlementId, amountMilli, actualMinutes).getOrThrow()
-            val settled = claim.copy(
-                settledAt = System.currentTimeMillis(),
-                settlementId = settlementId,
-                settlementMilli = amountMilli,
-                settlementMinutes = actualMinutes
-            )
-            db.taskClaimDao().upsertAll(listOf(settled))
-            refresh(identity).getOrThrow()
-        }.onFailure {
-            // 中转失败就别把本地这笔流水留着：它是 SEALED 的，留着就是一笔谁都收不回的钱。
-            runCatching { db.ledgerOpDao().deleteById(settlementId) }
-        }.map { }
+        return finishSettlement(
+            submit = { submit(identity, op.id).getOrThrow() },
+            refresh = { refresh(identity).getOrThrow() }
+        )
+    }
+
+    suspend fun resumeSettlements(identity: IdentityData) {
+        for (row in db.outboxDao().intents()) {
+            val intent = JsonCodec.json.decodeFromString<SettlementIntent>(row.envelopeJson)
+            if (intent.team == identity.teamId && intent.op.createdBy == identity.userId) submit(identity, row.id)
+        }
+    }
+
+    private suspend fun submit(identity: IdentityData, id: String): Result<Unit> = runCatching {
+        val row = db.outboxDao().intents().find { it.id == id }
+        if (row == null) {
+            check(db.ledgerOpDao().byId(id) != null)
+            return@runCatching
+        }
+        val intent = JsonCodec.json.decodeFromString<SettlementIntent>(row.envelopeJson)
+        val claim = intent.claim
+        val op = intent.op
+        check(intent.team == identity.teamId && op.createdBy == identity.userId)
+        db.outboxDao().reconcile(id)
+        repo.relay.settleTask(identity, claim.taskId, claim.userId, id, op.totalMilli, intent.minutes).getOrThrow()
+        db.withTransaction {
+            if (db.outboxDao().intents().none { it.id == id }) return@withTransaction
+            db.ledgerOpDao().insert(op)
+            check(repo.broadcastOp(identity, op, claim.userId).isNotBlank()) { "领取人不在通讯录，待对账" }
+            db.taskClaimDao().upsertAll(listOf(claim.copy(
+                settledAt = System.currentTimeMillis(), settlementId = id,
+                settlementMilli = op.totalMilli, settlementMinutes = intent.minutes
+            )))
+            db.outboxDao().finishIntent(id)
+        }
     }
 
     suspend fun openTasks(): List<TaskEntity> =
